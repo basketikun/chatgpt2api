@@ -275,37 +275,49 @@
         </div>
         <button type="button" class="btn btn-sm chat-new" @click="newRecord()"><ui-icon name="square-pen" class="icon-sm"></ui-icon>新建</button>
         <div class="row row-between chat-side-head">
-          <span>记录 <span class="num" x-text="list.length"></span></span>
-          <button type="button" class="btn btn-ghost btn-xs btn-square btn-plain text-danger" aria-label="清空" x-show="list.length" :disabled="loading" @click="clearAll()"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
+          <span>本地记录 <span class="num" x-text="list.length"></span></span>
+          <button type="button" class="btn btn-ghost btn-xs btn-square btn-plain text-danger" aria-label="清空" x-show="list.length" :disabled="loading || removing" @click="clearAll()"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
         </div>
-        <nav class="chat-list" aria-label="创作记录">
+        <nav class="chat-list" aria-label="创作记录" :aria-busy="listLoading">
           <template x-for="item in list" :key="item.id">
-            <div class="chat-item" :aria-current="activeId === item.id ? 'true' : null">
+            <div class="chat-item" :aria-current="(loadingRecordId ?? activeId) === item.id ? 'true' : null">
               <button type="button" class="chat-item-title" :title="item.title" @click="select(item.id)">
-                <ui-icon :name="recordIcons[item.type]" class="icon-sm text-subtle"></ui-icon>
+                <ui-icon :name="recordIcons[item.type || 'image']" class="icon-sm text-subtle" x-show="loadingRecordId !== item.id"></ui-icon>
+                <span class="loading loading-spinner loading-xs" x-show="loadingRecordId === item.id" x-cloak aria-hidden="true"></span>
                 <span class="truncate" x-text="item.title"></span>
               </button>
-              <button type="button" class="btn btn-ghost btn-xs btn-square chat-item-delete tooltip tooltip-left" data-tip="删除" aria-label="删除" :disabled="loading" @click="remove(item)"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
+              <button type="button" class="btn btn-ghost btn-xs btn-square chat-item-delete tooltip tooltip-left" data-tip="删除" aria-label="删除" :disabled="loading || removing" @click="remove(item)"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
             </div>
           </template>
-          <div class="empty" x-show="!list.length"><ui-icon name="history"></ui-icon>暂无记录</div>
+          <div class="empty" role="status" x-show="listLoading" x-cloak>
+            <span class="loading loading-spinner loading-xs" aria-hidden="true"></span>正在加载记录列表
+          </div>
+          <div class="empty" x-show="listError" x-cloak>
+            <span role="alert" x-text="listError"></span>
+            <button type="button" class="btn btn-ghost btn-sm" @click="loadHistory()">重试</button>
+          </div>
+          <div class="empty" x-show="!listLoading && !listError && !list.length" x-cloak><ui-icon name="history"></ui-icon>暂无记录</div>
         </nav>
       </aside>
 
       <section class="chat-main">
         <button type="button" class="btn btn-ghost btn-sm btn-square chat-menu" aria-label="创作记录" @click="sideOpen = true"><ui-icon name="panel-left"></ui-icon></button>
 
-        <div class="chat-stream" x-show="messages.length" x-effect="follow($el)">
+        <div class="empty grow" role="status" x-show="loadingRecordId !== null" x-cloak>
+          <span class="loading loading-spinner loading-sm" aria-hidden="true"></span>正在加载记录
+        </div>
+
+        <div class="chat-stream" x-show="loadingRecordId === null && turns.length" x-effect="follow($el)">
           <div class="chat-thread">
-            <template x-for="(message, index) in messages" :key="activeId + '-' + index">
+            <template x-for="message in messages" :key="message.key">
               <div class="chat-msg" :class="message.role">
                 <template x-if="message.role === 'user'">
                   <div class="vstack vstack-sm chat-user">
-                    <div class="chat-user-images" x-show="parts(message, 'image_url').length">
-                      <template x-for="(part, imageIndex) in parts(message, 'image_url')" :key="imageIndex">
+                    <div class="chat-user-images" x-show="message.references.length">
+                      <template x-for="(reference, imageIndex) in message.references" :key="reference.id">
                         <figure class="chat-user-image">
-                          <button type="button" class="chat-zoom" @click="lightbox(parts(message, 'image_url').map((item) => ({ src: item.image_url.url })), imageIndex)"><img :src="part.image_url.url" alt="" loading="lazy"></button>
-                          <button type="button" class="btn btn-ghost btn-xs" @click="addToEdit(part.image_url.url, 'image-' + (imageIndex + 1) + '.png')"><ui-icon name="image-plus" class="icon-sm"></ui-icon>加入编辑</button>
+                          <button type="button" class="chat-zoom" @click="lightbox(message.references.map((item) => ({ src: item.url })), imageIndex)"><img :src="reference.url" :alt="reference.name" loading="lazy" decoding="async"></button>
+                          <button type="button" class="btn btn-ghost btn-xs" @click="addToEdit(reference.file)"><ui-icon name="image-plus" class="icon-sm"></ui-icon>加入编辑</button>
                         </figure>
                       </template>
                     </div>
@@ -317,10 +329,10 @@
                       </div>
                     </template>
                     <div class="bubble" x-show="text(message)" x-text="text(message)"></div>
-                    <template x-if="messages[index + 1]?.image_turn">
+                    <template x-if="message.imageTurn">
                       <div class="row row-xs chat-user-meta">
-                        <span class="text-xs text-muted num" x-text="turnMeta(messages[index + 1].image_turn)"></span>
-                        <button type="button" class="btn btn-ghost btn-xs" :disabled="loading" @click="reuseTurn(messages[index + 1].image_turn)"><ui-icon name="sliders-horizontal" class="icon-sm"></ui-icon>复用配置</button>
+                        <span class="text-xs text-muted num" x-text="turnMeta(message.imageTurn)"></span>
+                        <button type="button" class="btn btn-ghost btn-xs" :disabled="loading" @click="reuseTurn(message.imageTurn)"><ui-icon name="sliders-horizontal" class="icon-sm"></ui-icon>复用配置</button>
                       </div>
                     </template>
                   </div>
@@ -328,35 +340,35 @@
 
                 <template x-if="message.role === 'assistant'">
                   <div class="vstack vstack-md">
-                    <template x-for="part in parts(message, 'audio')" :key="part.url.length">
-                      <audio controls class="chat-audio" :src="part.url"></audio>
+                    <template x-for="part in parts(message, 'audio')" :key="part.mediaId">
+                      <audio controls class="chat-audio" preload="metadata" :src="referencePreviews[part.mediaId]?.url"></audio>
                     </template>
 
                     <div class="chat-tasks" :class="{ single: parts(message, 'image_task').length === 1 }" x-show="parts(message, 'image_task').length">
-                      <template x-for="part in parts(message, 'image_task')" :key="part.task_id">
+                      <template x-for="part in parts(message, 'image_task')" :key="part.index">
                         <div class="chat-task">
-                          <div class="chat-task-media" :class="{ 'chat-task-loading': part.status === 'running' || part.status === 'queued' }" :style="{ aspectRatio: part.ratio === 'auto' ? '1' : part.ratio.replace(':', ' / ') }">
-                            <template x-if="part.status === 'success'">
-                              <button type="button" class="chat-zoom chat-task-image" x-data="{ dim: '', bytes: 0 }" @click="openImage(message, part)"><img :src="part.url" :alt="'结果 ' + part.index" loading="lazy" @load="dim = $el.naturalWidth + '×' + $el.naturalHeight; fetch(part.url).then((response) => response.blob()).then((blob) => bytes = blob.size)"><span class="chat-task-badge num" x-show="dim" x-text="dim + (bytes ? ' · ' + $bytes(bytes) : '')"></span></button>
+                          <div class="chat-task-media" :class="{ 'chat-task-loading': ['submitting', 'running', 'queued'].includes(taskState(message.imageTurn, part)) }" :style="{ aspectRatio: part.ratio === 'auto' ? '1' : part.ratio.replace(':', ' / ') }">
+                            <template x-if="taskState(message.imageTurn, part) === 'success'">
+                              <button type="button" class="chat-zoom chat-task-image" x-data="{ dim: '', bytes: 0 }" @click="openImage(message.imageTurn, part)"><img :src="part.url" :alt="'结果 ' + part.index" loading="lazy" @load="dim = $el.naturalWidth + '×' + $el.naturalHeight; fetch(part.url).then((response) => response.blob()).then((blob) => bytes = blob.size)"><span class="chat-task-badge num" x-show="dim" x-text="dim + (bytes ? ' · ' + $bytes(bytes) : '')"></span></button>
                             </template>
-                            <template x-if="part.status !== 'success'">
+                            <template x-if="taskState(message.imageTurn, part) !== 'success'">
                               <div class="chat-task-state">
-                                <ui-icon name="triangle-alert" class="icon-lg text-danger" x-show="part.status === 'error'"></ui-icon>
+                                <ui-icon name="triangle-alert" class="icon-lg text-danger" x-show="taskState(message.imageTurn, part) === 'error'"></ui-icon>
                                 <span class="text-strong" x-text="'图片 ' + part.index + '/' + part.total"></span>
-                                <span class="text-xs" :class="{ 'text-danger': part.status === 'error' }" x-text="part.status === 'error' ? part.error : part.status === 'queued' ? '排队中' : progressLabels[part.progress] || '生成中'"></span>
+                                <span class="text-xs" :class="{ 'text-danger': taskState(message.imageTurn, part) === 'error' }" x-text="taskLabel(message.imageTurn, part)"></span>
                               </div>
                             </template>
                           </div>
                           <div class="chat-task-foot row row-between">
-                            <span class="text-xs text-muted num" x-text="taskMeta(part)"></span>
+                            <span class="text-xs text-muted num" x-text="taskMeta(message.imageTurn, part)"></span>
                             <div class="row row-xs">
-                              <template x-if="part.status === 'success'">
+                              <template x-if="taskState(message.imageTurn, part) === 'success'">
                                 <div class="row row-xs">
-                                  <button type="button" class="btn btn-ghost btn-xs btn-square btn-plain tooltip" data-tip="加入编辑" aria-label="加入编辑" @click="addToEdit(part.url, 'image-' + part.index + '.png', message.image_turn)"><ui-icon name="image-plus" class="icon-sm"></ui-icon></button>
+                                  <button type="button" class="btn btn-ghost btn-xs btn-square btn-plain tooltip" data-tip="加入编辑" aria-label="加入编辑" @click="addToEdit(part.url, 'image-' + part.index + '.png', message.imageTurn)"><ui-icon name="image-plus" class="icon-sm"></ui-icon></button>
                                   <a class="btn btn-ghost btn-xs btn-square btn-plain tooltip" data-tip="下载" aria-label="下载" :href="part.url" :download="'image-' + part.index + '.png'"><ui-icon name="download" class="icon-sm"></ui-icon></a>
                                 </div>
                               </template>
-                              <button type="button" class="btn btn-ghost btn-xs btn-square btn-plain tooltip text-danger" data-tip="重新生成这一张" aria-label="重新生成这一张" x-show="part.status === 'error' && message.image_turn" @click="retryTask(index, part, message.image_turn)"><ui-icon name="rotate-ccw" class="icon-sm"></ui-icon></button>
+                              <button type="button" class="btn btn-ghost btn-xs btn-square btn-plain tooltip text-danger" data-tip="重新生成这一张" aria-label="重新生成这一张" x-show="taskState(message.imageTurn, part) === 'error'" :disabled="loading || removing" @click="retryTask(message.imageTurn, part)"><ui-icon name="rotate-ccw" class="icon-sm"></ui-icon></button>
                             </div>
                           </div>
                         </div>
@@ -378,10 +390,16 @@
           </div>
         </div>
 
-        <div class="chat-dock" :class="{ 'chat-dock-center': !messages.length }">
-          <div class="chat-hero" x-show="!messages.length">
+        <div class="chat-dock" :class="{ 'chat-dock-center': loadingRecordId === null && !turns.length }">
+          <div class="chat-hero" x-show="loadingRecordId === null && !turns.length">
             <h1 class="chat-hero-title" x-text="{ chat: '今天想聊点什么？', image: '把想法变成画面', voice: '文字与语音互转' }[mode]"></h1>
             <p class="chat-hero-sub" x-text="{ chat: '提问、联网搜索，或上传图片一起提问', image: '描述想要的画面，也可以加入参考图进行修改', voice: '合成自然语音，或把音频转写成文字' }[mode]"></p>
+          </div>
+
+          <div role="alert" class="alert alert-soft alert-warning" x-show="historyError" x-cloak>
+            <ui-icon name="triangle-alert"></ui-icon><span class="grow" x-text="historyError?.message"></span>
+            <button type="button" class="btn btn-sm" @click="select(historyError.id)">重试</button>
+            <button type="button" class="btn btn-ghost btn-xs btn-square" aria-label="关闭" @click="historyError = null"><ui-icon name="x" class="icon-sm"></ui-icon></button>
           </div>
 
           <div role="alert" class="alert alert-soft alert-error" x-show="error" x-cloak>
@@ -399,7 +417,7 @@
                 <template x-for="image in images" :key="image.id">
                 <div class="composer-chip">
                   <img :src="image.url" :alt="image.name">
-                  <button type="button" :aria-label="'移除 ' + image.name" @click="images = images.filter((item) => item.id !== image.id)"><ui-icon name="x" class="icon-sm"></ui-icon></button>
+                  <button type="button" :aria-label="'移除 ' + image.name" @click="removeDraftImages(new Set([image.id]))"><ui-icon name="x" class="icon-sm"></ui-icon></button>
                 </div>
                 </template>
               </div>

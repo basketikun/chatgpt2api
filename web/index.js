@@ -46,8 +46,8 @@ async function api(path, options) {
 api.blob = async (path, options) => (await send(path, options)).blob();
 
 /** 以 SSE 方式读取流式响应，逐条回调解析后的事件。 */
-api.stream = async (path, body, onEvent) => {
-  const response = await send(path, { method: "POST", body });
+api.stream = async (path, body, onEvent, key) => {
+  const response = await send(path, { method: "POST", body, key });
   const reader = response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream()).getReader();
   while (true) {
     const { done, value } = await reader.read();
@@ -85,7 +85,9 @@ const readDataUrl = (file) => new Promise((resolve, reject) => {
 });
 
 async function urlToFile(url, name) {
-  const blob = await (await fetch(url)).blob();
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`读取参考图失败（${response.status}）`);
+  const blob = await response.blob();
   return new File([blob], name, { type: blob.type });
 }
 
@@ -401,7 +403,7 @@ Alpine.data("login", () => ({
     this.loading = true;
     try {
       const data = await api("/auth/login", { method: "POST", body: {}, key: this.key });
-      session.set({ key: this.key, role: data.role, name: data.name });
+      session.set({ key: this.key, role: data.role, name: data.name, subjectId: data.subject_id });
       this.$go("/");
     } catch (error) {
       this.error = error.message;
@@ -532,13 +534,145 @@ Alpine.data("overview", () => {
 });
 
 /* ---------- 页面：chat ---------- */
+const workbenchStores = ["records", "turns", "references"];
+let workbenchDatabase;
+
+async function workbenchOwner(identity) {
+  if (identity?.subjectId) return identity.subjectId;
+  if (!identity) throw new Error("请先登录");
+  // 升级前的登录态只保存了密钥，补齐稳定的用户编号。
+  const data = await api("/auth/login", { method: "POST", key: identity.key });
+  if (!data.subject_id || session.get()?.key !== identity.key) throw new Error("登录状态已变更，请重新登录");
+  session.set({ ...identity, subjectId: data.subject_id });
+  return data.subject_id;
+}
+
+function openWorkbenchDatabase() {
+  if (!workbenchDatabase) {
+    workbenchDatabase = new Promise((resolve, reject) => {
+      const request = indexedDB.open("chatgpt2api-workbench", 1);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        db.createObjectStore("records", { keyPath: ["owner", "id"] });
+        db.createObjectStore("turns", { keyPath: ["owner", "recordId", "id"] });
+        db.createObjectStore("references", { keyPath: ["owner", "recordId", "id"] });
+      };
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          workbenchDatabase = null;
+        };
+        resolve(db);
+      };
+    }).catch((error) => {
+      workbenchDatabase = null;
+      throw error;
+    });
+  }
+  return workbenchDatabase;
+}
+
+async function workbenchTransaction(stores, mode, operation) {
+  const db = await openWorkbenchDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, mode);
+    tx.onabort = () => reject(tx.error ?? new Error("本地记录读写已中断"));
+    try {
+      const result = operation(tx);
+      tx.oncomplete = () => resolve(result?.());
+    } catch (error) {
+      tx.abort();
+      reject(error);
+    }
+  });
+}
+
+// 复合键的前缀限定在当前用户或当前记录内，列表只读取标题等元数据。
+const workbenchRange = (...prefix) => IDBKeyRange.bound(prefix, [...prefix, []]);
+const workbenchError = (error) => error.name === "QuotaExceededError"
+  ? "浏览器存储空间不足，请清理旧记录后重试"
+  : error.message;
+
+function workbenchHistory(owner) {
+  const read = (name, operation) => workbenchTransaction([name], "readonly", (tx) => {
+    const request = operation(tx.objectStore(name));
+    return () => request.result;
+  });
+  return {
+    list: () => read("records", (store) => store.getAll(workbenchRange(owner))),
+    turns: (id) => read("turns", (store) => store.getAll(workbenchRange(owner, id))),
+    turn: (id, turnId) => read("turns", (store) => store.get([owner, id, turnId])),
+    references: (id) => read("references", (store) => store.getAll(workbenchRange(owner, id))),
+
+    append(recordId, title, turn, references) {
+      return workbenchTransaction(workbenchStores, "readwrite", (tx) => {
+        const records = tx.objectStore("records");
+        let saved;
+        const request = records.get([owner, recordId]);
+        request.onsuccess = () => {
+          const previous = request.result;
+          if (!previous && title === null) return;
+          saved = { owner, id: recordId, title: previous?.title ?? title, updatedAt: turn.createdAt };
+          saved.type = previous?.type ?? turn.type;
+          records.put(saved);
+          tx.objectStore("turns").add({ ...turn, owner, recordId });
+          const files = tx.objectStore("references");
+          for (const { id, file } of references) files.put({ owner, recordId, id, file });
+        };
+        return () => saved;
+      });
+    },
+
+    updateTurn(id, turnId, change, attachments) {
+      return workbenchTransaction(attachments.length ? ["turns", "references"] : ["turns"], "readwrite", (tx) => {
+        const turns = tx.objectStore("turns");
+        let saved;
+        const request = turns.get([owner, id, turnId]);
+        request.onsuccess = () => {
+          if (!request.result) return;
+          saved = change(request.result);
+          if (!saved) return;
+          turns.put(saved);
+          for (const { id: fileId, file } of attachments) {
+            tx.objectStore("references").put({ owner, recordId: id, id: fileId, file });
+          }
+        };
+        return () => saved;
+      });
+    },
+
+    remove(id) {
+      return workbenchTransaction(workbenchStores, "readwrite", (tx) => {
+        tx.objectStore("records").delete([owner, id]);
+        tx.objectStore("turns").delete(workbenchRange(owner, id));
+        tx.objectStore("references").delete(workbenchRange(owner, id));
+      });
+    },
+
+    clear() {
+      return workbenchTransaction(workbenchStores, "readwrite", (tx) => {
+        for (const name of workbenchStores) tx.objectStore(name).delete(workbenchRange(owner));
+      });
+    },
+  };
+}
+
 const progressLabels = { getting_account: "确认可用账号", uploading: "上传图片", bootstrapping: "预热首页", getting_token: "获取凭证", preparing_conversation: "准备会话", starting_generation: "启动生成", generating: "生成中", receiving_image: "接收图片" };
 const ratios = [["1:1", 1024, 1024, "square"], ["2:3", 1024, 1536, "rectangle-vertical"], ["3:2", 1536, 1024, "rectangle-horizontal"], ["3:4", 1024, 1365, "rectangle-vertical"], ["4:3", 1365, 1024, "rectangle-horizontal"], ["9:16", 1088, 1920, "rectangle-vertical"], ["16:9", 1920, 1088, "rectangle-horizontal"], ["auto", 1024, 1024, "image"]];
 const running = (part) => part.status === "queued" || part.status === "running";
-const imagePart = (task, index, total, ratio) => ({ type: "image_task", task_id: String(task.id), index, total, ratio, status: task.status, progress: task.progress, elapsed_seconds: task.elapsed_seconds, duration_ms: task.duration_ms, url: task.results[0]?.url, error: task.error });
-const userContent = (text, images) => images.length ? [...(text ? [{ type: "text", text }] : []), ...images.map((image) => ({ type: "image_url", image_url: { url: image.url } }))] : text;
+const imagePart = (task, part) => ({
+  ...part, taskId: task.id, historyId: task.history_id || task.id, turnId: task.turn_id || task.id,
+  status: task.status, progress: task.progress, elapsed: task.elapsed_seconds, duration: task.duration_ms,
+  url: task.results?.[0]?.url, error: task.error,
+});
 const sizeOf = (settings) => settings.ratio === "auto" ? "auto" : ratios.find(([value]) => value === settings.ratio).slice(1, 3).join("x");
-const fromUrl = async (url, name) => ({ id: uid(), name, url, file: await urlToFile(url, name) });
+const imagePreview = (file, id = uid()) => ({ id, file, name: file.name, url: URL.createObjectURL(file) });
+const releasePreviews = (previews) => previews.forEach(({ url }) => URL.revokeObjectURL(url));
+const newWorkbenchTurn = (type, prompt, fields) => ({
+  id: uid(), type, prompt, createdAt: Date.now(), referenceIds: [], ...fields,
+});
 
 /** 创作模式：每个模式对应的记录类型，第一个为默认类型。 */
 const creationModes = [
@@ -549,8 +683,10 @@ const creationModes = [
 const recordIcons = { chat: "message-circle", image: "image", speech: "audio-lines", transcription: "mic" };
 
 Alpine.data("chat", () => {
-  const retrying = new Set();
-  let followed, recorder;
+  const identity = session.get();
+  let history, followed, recorder;
+  let selectionVersion = 0;
+  const polling = new Set();
 
   return {
     modes: creationModes,
@@ -569,12 +705,16 @@ Alpine.data("chat", () => {
     ],
     formats: [["mp3", "MP3"], ["opus", "Opus"], ["aac", "AAC"], ["flac", "FLAC"], ["wav", "WAV"]],
     ratios,
-    progressLabels,
     mode: "chat",
     type: "chat",
     list: [],
-    loaded: {},
+    listLoading: true,
+    listError: "",
     activeId: null,
+    turns: [],
+    referencePreviews: {},
+    loadingRecordId: null,
+    historyError: null,
     models: ["auto"],
     model: "auto",
     imageModels: [],
@@ -584,61 +724,92 @@ Alpine.data("chat", () => {
     format: "mp3",
     audio: null,
     recording: false,
+    streaming: {},
     quota: null,
     settings: { ratio: "1:1", count: 1 },
     input: "",
     images: [],
+    submittingTurns: new Set(),
     loading: false,
+    removing: false,
     error: "",
     sideOpen: false,
     gone: false,
-    polling: new Set(),
 
     init() {
       api("/v1/models").then((result) => {
-        const ids = [...new Set(result.data.map((item) => item.id))];
         this.models = [...new Set(["auto", ...result.data.filter((item) => item.type !== "image").map((item) => item.id)])];
         this.imageModels = result.data.filter((item) => item.type === "image").map((item) => item.id);
+        if (this.type === "image" && !this.model) this.model = this.imageModels[0];
       }).catch((error) => this.error = error.message);
-      api("/api/conversations").then((result) => this.list = result).catch((error) => this.error = error.message);
+      this.loadHistory();
       this.loadQuota();
     },
 
     destroy() {
       this.gone = true;
       recorder?.stream.getTracks().forEach((track) => track.stop());
+      selectionVersion++;
+      releasePreviews(Object.values(this.referencePreviews));
+      releasePreviews(this.images);
     },
 
-    async loadQuota() {
-      if (session.get().role !== "admin") return;
+    async loadHistory() {
+      this.listLoading = true;
+      this.listError = "";
       try {
-        this.quota = (await api("/api/accounts/summary")).quota;
+        history ??= workbenchHistory(await workbenchOwner(identity));
+        const records = await history.list();
+        if (!this.gone) this.list = records.sort((a, b) => b.updatedAt - a.updatedAt);
       } catch (error) {
-        toast(error.message);
+        this.listError = workbenchError(error);
+      } finally {
+        this.listLoading = false;
       }
     },
 
-    get active() {
-      return this.loaded[this.activeId];
-    },
-
-    get messages() {
-      return this.active ? this.active.messages : [];
-    },
-
-    get waiting() {
-      return this.loading && this.messages.at(-1)?.role === "user";
+    async loadQuota() {
+      if (session.get()?.role !== "admin" || this.gone) return;
+      try {
+        this.quota = (await api("/api/accounts/summary")).quota;
+      } catch (error) {
+        if (!this.gone) toast(error.message);
+      }
     },
 
     get canSend() {
-      if (this.loading) return false;
-      if (this.mode === "chat") return this.input || this.images.length;
-      if (this.type === "transcription") return Boolean(this.audio);
-      return this.input;
+      if (this.listLoading || this.listError || this.loading || this.removing || this.loadingRecordId !== null) return false;
+      if (this.type === "transcription") return !!this.audio;
+      return !!this.input.trim() || (this.type === "chat" && this.images.length > 0);
+    },
+
+    get messages() {
+      return this.turns.flatMap((turn) => {
+        const user = {
+          key: `${turn.id}-user`, role: "user",
+          content: turn.input ?? turn.prompt,
+          references: this.referenceImages(turn), imageTurn: turn.parts ? turn : null,
+        };
+        const content = turn.parts
+          ? turn.parts.map((part) => ({ ...part, type: "image_task" }))
+          : this.streaming[turn.id] ?? turn.reply;
+        return content === undefined ? [user] : [
+          user, { key: `${turn.id}-assistant`, role: "assistant", content, imageTurn: user.imageTurn },
+        ];
+      });
+    },
+
+    get waiting() {
+      const turn = this.turns.at(-1);
+      return this.loading && turn && !turn.parts && turn.reply === undefined && this.streaming[turn.id] === undefined;
     },
 
     get placeholder() {
-      return { chat: this.webSearch ? "搜索网络并提问" : "输入问题", image: this.images.length ? "描述如何修改参考图" : "描述想要生成的画面", speech: "输入要合成的文本" }[this.type];
+      return {
+        chat: this.webSearch ? "搜索网络并提问" : "输入问题",
+        image: this.images.length ? "描述如何修改参考图" : "描述想要生成的画面",
+        speech: "输入要合成的文本",
+      }[this.type];
     },
 
     get settingsLabel() {
@@ -655,83 +826,114 @@ Alpine.data("chat", () => {
       this.model = type === "image" ? this.imageModels[0] : "auto";
       this.webSearch = false;
       this.error = "";
-      if (this.mode === "voice") this.images = [];
+      if (this.mode === "voice") this.removeDraftImages(new Set(this.images.map((image) => image.id)));
+    },
+
+    setRecord(id, turns = []) {
+      releasePreviews(Object.values(this.referencePreviews));
+      this.referencePreviews = {};
+      this.activeId = id;
+      this.turns = turns;
     },
 
     async select(id) {
+      if (this.loadingRecordId === id || this.removing) return;
+      const selection = ++selectionVersion;
+      this.historyError = null;
+      this.error = "";
+      this.sideOpen = false;
+      this.loadingRecordId = id;
       try {
-        this.loaded[id] = await api(`/api/conversations/${id}`);
-        this.activeId = id;
-        this.error = "";
-        this.sideOpen = false;
-        this.poll(id);
+        const turns = await history.turns(id);
+        if (selection !== selectionVersion) return;
+        if (!turns.length) throw new Error("本地记录已删除");
+        this.setRecord(id, turns.sort((a, b) => a.createdAt - b.createdAt));
+        for (const turn of turns) {
+          if (turn.parts?.some(running)) this.poll(id, turn.id);
+        }
+        this.loadReferencePreviews(id, selection);
       } catch (error) {
-        this.error = error.message;
+        if (selection === selectionVersion) this.historyError = { id, message: workbenchError(error) };
+      } finally {
+        if (selection === selectionVersion) this.loadingRecordId = null;
       }
     },
 
+    async loadReferencePreviews(id, selection) {
+      try {
+        const references = await history.references(id);
+        if (selection === selectionVersion) this.showReferences(references);
+      } catch (error) {
+        if (selection === selectionVersion) this.error = workbenchError(error);
+      }
+    },
+
+    showReferences(references) {
+      for (const { id, file } of references) {
+        this.referencePreviews[id] ??= imagePreview(file, id);
+      }
+    },
+
+    referenceImages(turn) {
+      return turn.referenceIds.map((id) => this.referencePreviews[id]).filter(Boolean);
+    },
+
     newRecord() {
-      this.activeId = null;
+      selectionVersion++;
+      this.loadingRecordId = null;
+      this.historyError = null;
+      this.setRecord(null);
       this.error = "";
       this.sideOpen = false;
     },
 
     async remove(item) {
-      if (!await confirmDialog({ title: "删除记录", text: `确定删除「${item.title}」吗？`, ok: "删除" })) return;
+      if (!await confirmDialog({ title: "删除本地记录", text: `确定删除「${item.title}」吗？`, ok: "删除" })) return;
+      if (this.loading || this.removing) return;
+      this.removing = true;
       try {
-        await api(`/api/conversations/${item.id}`, { method: "DELETE" });
+        await history.remove(item.id);
         this.list = this.list.filter((entry) => entry.id !== item.id);
-        if (this.activeId === item.id) this.activeId = null;
+        if ([this.loadingRecordId, this.activeId, this.historyError?.id].includes(item.id)) this.newRecord();
       } catch (error) {
-        toast(error.message);
+        toast(workbenchError(error));
+      } finally {
+        this.removing = false;
       }
     },
 
     async clearAll() {
-      if (!await confirmDialog({ title: "清空记录", text: "删除全部创作记录，此操作无法撤销。", ok: "全部删除" })) return;
+      if (!await confirmDialog({ title: "清空本地记录", text: "删除此浏览器中当前账号的全部创作记录，此操作无法撤销。", ok: "全部删除" })) return;
+      if (this.loading || this.removing) return;
+      this.removing = true;
       try {
-        await api("/api/conversations", { method: "DELETE" });
+        await history.clear();
         this.list = [];
-        this.activeId = null;
-        this.sideOpen = false;
+        this.newRecord();
       } catch (error) {
-        toast(error.message);
+        toast(workbenchError(error));
+      } finally {
+        this.removing = false;
       }
     },
 
-    /** 更新本地记录并同步保存。 */
-    async save(id, changes) {
-      Object.assign(this.loaded[id], changes);
-      await api(`/api/conversations/${id}`, { method: "PATCH", body: changes });
-    },
-
-    /** 有当前记录就一直追加一轮，只有用户点「新建」后（无当前记录）的第一次提交才创建记录；turn 只含本轮用户消息，不带上下文。 */
-    async begin(type, model, title, content, extra) {
-      const turn = [{ role: "user", content }];
-      if (this.active) {
-        const messages = [...this.active.messages, ...turn];
-        await this.save(this.activeId, { messages });
-        return { id: this.activeId, messages, turn };
-      }
-      const created = await api("/api/conversations", { method: "POST", body: { title: title.slice(0, 30), type, model, messages: turn, extra } });
-      this.loaded[created.id] = created;
-      this.list.unshift({ id: created.id, title: created.title, type });
-      this.activeId = created.id;
-      return { id: created.id, messages: turn, turn };
-    },
-
-    async addImages(files) {
+    addImages(files) {
       this.error = "";
       try {
-        const images = await Promise.all([...files].map(async (file) => {
+        const selected = [...files];
+        for (const file of selected) {
           if (!file.type.startsWith("image/")) throw new Error(`${file.name} 不是图片文件`);
           if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name} 超过 10MB`);
-          return { id: uid(), name: file.name, url: await readDataUrl(file), file };
-        }));
-        this.images.push(...images);
+        }
+        this.images.push(...selected.map((file) => imagePreview(file)));
       } catch (error) {
         this.error = error.message;
       }
+    },
+
+    removeDraftImages(ids) {
+      releasePreviews(this.images.filter((image) => ids.has(image.id)));
+      this.images = this.images.filter((image) => !ids.has(image.id));
     },
 
     paste(event) {
@@ -742,73 +944,105 @@ Alpine.data("chat", () => {
 
     send() {
       if (!this.canSend) return;
-      if (this.mode === "image") return this.runImageTurn(this.input, this.model, this.settings, this.images);
+      if (this.type === "image") return this.runImageTurn(this.input, this.model, { ...this.settings }, [...this.images]);
       if (this.type === "speech") return this.sendSpeech();
       if (this.type === "transcription") return this.sendTranscription();
       return this.sendChat();
     },
 
-    async sendChat() {
-      const extra = { web_search: this.webSearch, reasoning_effort: this.effort };
-      const body = { model: this.model, stream: true, ...(this.effort && { reasoning: { effort: this.effort } }), ...(this.webSearch && { tools: [{ type: "web_search" }] }) };
+    async beginTurn(turn, refs, selection, submittedInput) {
+      const existing = this.activeId;
+      const id = existing ?? uid();
+      const record = await history.append(id, existing ? null : turn.prompt.slice(0, 30), turn, refs);
+      if (!record) throw new Error("本地记录已删除，请新建记录");
+      if (!this.gone) {
+        this.list = [record, ...this.list.filter((item) => item.id !== id)];
+        if (selection === selectionVersion) {
+          if (!existing) this.setRecord(id);
+          if (turn.type !== "transcription" && this.input === submittedInput) this.input = "";
+          this.removeDraftImages(new Set(turn.referenceIds));
+        }
+        if (this.activeId === id) {
+          if (!this.turns.some((item) => item.id === turn.id)) this.turns.push(turn);
+          this.showReferences(refs);
+        }
+      }
+      return id;
+    },
+
+    saveReply(id, turn, reply, attachments) {
+      return this.updateTurn(id, turn.id, (current) => ({ ...current, reply }), attachments);
+    },
+
+    async runTextTurn(turn, refs, request) {
+      const selection = selectionVersion;
       this.loading = true;
       this.error = "";
-      let id, base, turn, output = "";
+      let id;
       try {
-        ({ id, messages: base, turn } = await this.begin("chat", this.model, this.input || "图片提问", userContent(this.input, this.images), extra));
-        this.input = "";
-        this.images = [];
-        await api.stream("/v1/responses", { ...body, input: turn }, (event) => {
+        id = await this.beginTurn(turn, refs, selection, this.input);
+        this.requireSession();
+        const { reply, attachments } = await request(selection);
+        await this.saveReply(id, turn, reply, attachments);
+      } catch (error) {
+        let message = workbenchError(error);
+        if (id) {
+          try {
+            await this.saveReply(id, turn, this.streaming[turn.id] ?? message);
+          } catch (storageError) {
+            message = workbenchError(storageError);
+          }
+        }
+        if (!this.gone && (selection === selectionVersion || this.activeId === id)) this.error = message;
+      } finally {
+        delete this.streaming[turn.id];
+        this.loading = false;
+      }
+    },
+
+    sendChat() {
+      const { input, model, effort, webSearch } = this;
+      const refs = [...this.images];
+      const turn = newWorkbenchTurn("chat", input || "图片提问", { input, model, referenceIds: refs.map(({ id }) => id) });
+      return this.runTextTurn(turn, refs, async () => {
+        // 数据 URL 只用于请求协议，历史中的参考图仍以文件存储。
+        const references = await Promise.all(refs.map(async ({ file }) => ({ type: "image_url", image_url: { url: await readDataUrl(file) } })));
+        const content = references.length ? [...(input ? [{ type: "text", text: input }] : []), ...references] : input;
+        const body = { model, stream: true, input: [{ role: "user", content }],
+          ...(effort && { reasoning: { effort } }), ...(webSearch && { tools: [{ type: "web_search" }] }) };
+        this.requireSession();
+        let output = "";
+        await api.stream("/v1/responses", body, (event) => {
           if (event.type !== "response.output_text.delta") return;
           output += event.delta;
-          this.loaded[id].messages = [...base, { role: "assistant", content: output }];
-        });
-        await this.save(id, { messages: [...base, { role: "assistant", content: output }] });
-      } catch (error) {
-        this.error = error.message;
-        if (id && !output) await this.save(id, { messages: [...base, { role: "assistant", content: error.message }] });
-      } finally {
-        this.loading = false;
-      }
+          this.streaming[turn.id] = output;
+        }, identity.key);
+        return { reply: output };
+      });
     },
 
-    async sendSpeech() {
+    sendSpeech() {
       const { input, voice, format } = this;
-      this.loading = true;
-      this.error = "";
-      let id, base;
-      try {
-        ({ id, messages: base } = await this.begin("speech", voice, input, input, { voice, format }));
-        this.input = "";
-        const blob = await api.blob("/v1/audio/speech", { method: "POST", body: { input, voice, response_format: format } });
-        await this.save(id, { messages: [...base, { role: "assistant", content: [{ type: "audio", url: await readDataUrl(blob), format }] }] });
-      } catch (error) {
-        this.error = error.message;
-        if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `合成失败：${error.message}` }] });
-      } finally {
-        this.loading = false;
-      }
+      const turn = newWorkbenchTurn("speech", input, { model: voice });
+      return this.runTextTurn(turn, [], async () => {
+        const file = await api.blob("/v1/audio/speech", { method: "POST", key: identity.key, body: { input, voice, response_format: format } });
+        const id = uid();
+        return { reply: [{ type: "audio", mediaId: id }], attachments: [{ id, file }] };
+      });
     },
 
-    async sendTranscription() {
+    sendTranscription() {
       const file = this.audio;
-      const form = new FormData();
-      form.append("file", file);
-      form.append("model", "gpt-transcribe");
-      this.loading = true;
-      this.error = "";
-      let id, base;
-      try {
-        ({ id, messages: base } = await this.begin("transcription", "gpt-transcribe", file.name, [{ type: "audio_file", name: file.name, size: file.size }], {}));
-        this.audio = null;
-        const { text } = await api("/v1/audio/transcriptions", { method: "POST", body: form });
-        await this.save(id, { messages: [...base, { role: "assistant", content: text }] });
-      } catch (error) {
-        this.error = error.message;
-        if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `转写失败：${error.message}` }] });
-      } finally {
-        this.loading = false;
-      }
+      const model = "gpt-transcribe";
+      const turn = newWorkbenchTurn("transcription", file.name, { model, input: [{ type: "audio_file", name: file.name, size: file.size }] });
+      return this.runTextTurn(turn, [], async (selection) => {
+        if (selection === selectionVersion && this.audio === file) this.audio = null;
+        const form = new FormData();
+        form.append("file", file);
+        form.append("model", model);
+        const { text } = await api("/v1/audio/transcriptions", { method: "POST", key: identity.key, body: form });
+        return { reply: text };
+      });
     },
 
     pickAudio(event) {
@@ -841,116 +1075,179 @@ Alpine.data("chat", () => {
       recorder.stop();
     },
 
-    async submitImage(prompt, model, settings, refs, historyId, turnId) {
-      if (!refs.length) return api("/api/tasks/image-generation", { method: "POST", body: { prompt, history_id: historyId, turn_id: turnId, model, size: sizeOf(settings), n: 1 } });
+    requireSession() {
+      if (session.get()?.key !== identity.key) throw new Error("登录状态已变更");
+    },
+
+    submitImage(prompt, model, settings, refs, previous) {
+      this.requireSession();
+      const key = identity.key;
+      const historyId = previous?.historyId;
+      const turnId = previous?.turnId;
+      if (!refs.length) return api("/api/tasks/image-generation", { method: "POST", key, body: { prompt, history_id: historyId, turn_id: turnId, model, size: sizeOf(settings), n: 1 } });
       const form = new FormData();
-      refs.forEach((image) => form.append("image", image.file));
+      refs.forEach(({ file }) => form.append("image", file));
       form.append("prompt", prompt);
       if (historyId) form.append("history_id", historyId);
       if (turnId) form.append("turn_id", turnId);
-      form.append("model", model);
+      if (model) form.append("model", model);
       form.append("size", sizeOf(settings));
       form.append("n", 1);
-      return api("/api/tasks/image-edit", { method: "POST", body: form });
+      return api("/api/tasks/image-edit", { method: "POST", key, body: form });
+    },
+
+    async updateTurn(id, turnId, change, attachments = []) {
+      const saved = await history.updateTurn(id, turnId, change, attachments);
+      if (saved && !this.gone && id === this.activeId) {
+        this.turns = this.turns.map((turn) => turn.id === turnId ? saved : turn);
+        this.showReferences(attachments);
+      }
+      return saved;
+    },
+
+    async submitPart(id, turn, part, refs, previous) {
+      let task;
+      let result;
+      try {
+        task = await this.submitImage(turn.prompt, turn.model, turn.settings, refs, previous);
+        result = imagePart(task, part);
+      } catch (error) {
+        result = { ...part, status: "error", error: error.message };
+      }
+      await this.updateTurn(id, turn.id, (current) => {
+        const old = current.parts[part.index - 1];
+        if (old.taskId !== part.taskId || old.status !== part.status) return;
+        current.parts[part.index - 1] = result;
+        current.model ||= task?.model ?? "";
+        return current;
+      });
+      return result;
     },
 
     async runImageTurn(prompt, model, settings, refs) {
-      const turn = { prompt, model, settings: { ...settings }, references: refs.map(({ id, name, url }) => ({ id, name, url })) };
-      const extra = { image_settings: turn.settings };
+      const selection = selectionVersion;
+      const turn = newWorkbenchTurn("image", prompt, {
+        settings, model,
+        referenceIds: refs.map(({ id }) => id),
+        parts: Array.from({ length: settings.count }, (_, index) => ({
+          index: index + 1, total: settings.count, ratio: settings.ratio, status: "submitting",
+        })),
+      });
       this.loading = true;
       this.error = "";
-      let id, base, parts = [];
-      const assistant = (content) => ({ role: "assistant", content, image_turn: turn });
+      this.submittingTurns.add(turn.id);
+      let id;
       try {
-        ({ id, messages: base } = await this.begin("image", model, prompt, userContent(prompt, refs), extra));
-        this.input = "";
-        this.images = [];
-        const first = await this.submitImage(prompt, model, settings, refs);
-        const tasks = [first, ...await Promise.all(Array.from({ length: settings.count - 1 }, () => this.submitImage(prompt, model, settings, refs, first.history_id || first.id, first.turn_id || first.id)))];
-        const ids = tasks.map((task) => String(task.id));
-        parts = tasks.map((task, index) => imagePart(task, index + 1, tasks.length, settings.ratio));
-        await this.save(id, { messages: [...base, assistant(parts)], extra: { ...extra, image_task_ids: ids } });
-        await this.poll(id);
+        id = await this.beginTurn(turn, refs, selection, this.input);
+        const [first, ...rest] = turn.parts;
+        const result = await this.submitPart(id, turn, first, refs);
+        if (!result.taskId) {
+          await this.updateTurn(id, turn.id, (current) => {
+            current.parts = current.parts.map((part) => part.status === "submitting" ? { ...part, status: "error", error: result.error } : part);
+            return current;
+          });
+        } else {
+          const submissions = await Promise.allSettled(rest.map((part) => this.submitPart(id, turn, part, refs, result)));
+          const failed = submissions.find((submission) => submission.status === "rejected");
+          if (failed) throw failed.reason;
+        }
       } catch (error) {
-        this.error = error.message;
-        if (id) await this.save(id, { messages: [...base, assistant(parts.length ? parts.map((part) => running(part) ? { ...part, status: "error", error: error.message } : part) : `生成失败：${error.message}`)] });
+        if (!this.gone && (selection === selectionVersion || this.activeId === id)) this.error = workbenchError(error);
+      } finally {
+        this.submittingTurns.delete(turn.id);
+        this.loading = false;
+        if (id && !this.gone) this.poll(id, turn.id);
+      }
+    },
+
+    // 任务状态保存在任务接口，读取后只更新本机对应的那一轮。
+    async poll(id, turnId) {
+      if (polling.has(turnId)) return;
+      polling.add(turnId);
+      try {
+        let turn = await history.turn(id, turnId);
+        while (!this.gone && turn?.parts.some(running)) {
+          const ids = turn.parts.filter(running).map((part) => part.taskId);
+          await sleep(2000);
+          if (this.gone) break;
+          this.requireSession();
+          const { items, missing_ids = [] } = await api(`/api/tasks?ids=${ids}`, { key: identity.key });
+          const tasks = new Map(items.map((task) => [task.id, task]));
+          const missing = new Set(missing_ids);
+          turn = await this.updateTurn(id, turnId, (current) => {
+            current.parts = current.parts.map((part) => {
+              if (!running(part)) return part;
+              if (tasks.has(part.taskId)) return imagePart(tasks.get(part.taskId), part);
+              if (missing.has(part.taskId)) return { ...part, status: "error", error: "任务记录已过期" };
+              return part;
+            });
+            return current;
+          });
+        }
+      } catch (error) {
+        if (this.activeId === id && this.loadingRecordId === null && !this.gone) this.error = workbenchError(error);
+      } finally {
+        polling.delete(turnId);
+        this.loadQuota();
+      }
+    },
+
+    async filesForTurn(id, turn) {
+      if (!turn.referenceIds.length) return [];
+      const files = new Map((await history.references(id)).map((entry) => [entry.id, entry]));
+      return turn.referenceIds.map((refId) => {
+        const entry = files.get(refId);
+        if (!entry) throw new Error("本地参考图已丢失");
+        return entry;
+      });
+    },
+
+    async retryTask(turn, failed) {
+      if (this.loading || this.removing) return;
+      const id = this.activeId;
+      this.error = "";
+      this.loading = true;
+      try {
+        const refs = await this.filesForTurn(id, turn);
+        const previous = failed.taskId ? failed : turn.parts.find((part) => part.taskId);
+        await this.submitPart(id, turn, failed, refs, previous);
+        if (!this.gone) this.poll(id, turn.id);
+      } catch (error) {
+        if (this.activeId === id && !this.gone) this.error = workbenchError(error);
       } finally {
         this.loading = false;
       }
     },
 
-    /** 轮询会话里未结束的生图任务直到全部结束；离开页面时停止，回到会话后由 select 接着轮询。 */
-    async poll(id) {
-      if (this.polling.has(id)) return;
-      this.polling.add(id);
-      try {
-        while (!this.gone) {
-          const ids = this.loaded[id].messages.flatMap((message) => this.parts(message, "image_task")).filter(running).map((part) => part.task_id);
-          if (!ids.length) break;
-          await sleep(2000);
-          if (this.gone) break;
-          const found = new Map((await api(`/api/tasks?ids=${ids}`)).items.map((task) => [String(task.id), task]));
-          const messages = this.loaded[id].messages.map((message) => this.parts(message, "image_task").some((part) => found.has(part.task_id)) ? { ...message, content: message.content.map((part) => found.has(part.task_id) ? imagePart(found.get(part.task_id), part.index, part.total, part.ratio) : part) } : message);
-          await this.save(id, { messages });
-        }
-        this.loadQuota();
-      } catch (error) {
-        this.error = error.message;
-      } finally {
-        this.polling.delete(id);
-      }
-    },
-
-    async retryTask(messageIndex, failed, turn) {
-      if (retrying.has(failed.task_id)) return;
-      retrying.add(failed.task_id);
-      const id = this.activeId;
-      this.loading = true;
-      this.error = "";
-      const replace = (taskId, part) => this.save(id, { messages: this.loaded[id].messages.map((message, index) => index === messageIndex ? { ...message, content: message.content.map((item) => item.task_id === taskId ? part : item) } : message) });
-      try {
-        const previous = (await api(`/api/tasks?ids=${failed.task_id}`)).items[0];
-        const refs = await Promise.all(turn.references.map((ref) => fromUrl(ref.url, ref.name)));
-        let part = imagePart(await this.submitImage(turn.prompt, turn.model, turn.settings, refs, previous.history_id || previous.id, previous.turn_id || previous.id), failed.index, failed.total, failed.ratio);
-        await replace(failed.task_id, part);
-        while (running(part)) {
-          await sleep(2000);
-          const next = imagePart((await api(`/api/tasks?ids=${part.task_id}`)).items[0], failed.index, failed.total, failed.ratio);
-          await replace(part.task_id, next);
-          part = next;
-        }
-        this.loadQuota();
-      } catch (error) {
-        this.error = error.message;
-      } finally {
-        retrying.delete(failed.task_id);
-        this.loading = retrying.size > 0;
-      }
-    },
-
-    /** 把图片记录的提示词、参考图和设置放回输入框。 */
     async reuseTurn(turn) {
+      const selection = selectionVersion;
       try {
+        const refs = await this.filesForTurn(this.activeId, turn);
+        if (selection !== selectionVersion) return;
+        releasePreviews(this.images);
+        this.images = refs.map(({ id, file }) => imagePreview(file, id));
         this.setMode("image");
-        this.images = await Promise.all(turn.references.map((ref) => fromUrl(ref.url, ref.name)));
         this.input = turn.prompt;
         this.model = turn.model;
         this.settings = { ...turn.settings };
       } catch (error) {
-        this.error = error.message;
+        if (selection === selectionVersion) this.error = workbenchError(error);
       }
     },
 
-    async addToEdit(url, name, turn) {
+    async addToEdit(source, name, turn) {
+      const selection = selectionVersion;
       try {
+        const file = typeof source === "string" ? await urlToFile(source, name) : source;
+        if (selection !== selectionVersion) return;
+        this.images.push(imagePreview(file));
         if (this.mode === "voice" || turn) this.setMode("image");
-        this.images.push(await fromUrl(url, name));
         if (turn) {
           this.model = turn.model;
           this.settings = { ...turn.settings };
         }
       } catch (error) {
-        this.error = error.message;
+        if (selection === selectionVersion) this.error = error.message;
       }
     },
 
@@ -958,23 +1255,41 @@ Alpine.data("chat", () => {
       this.settings.ratio = ratio;
     },
 
-    text: (message) => typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.text).join(""),
+    text: (message) => typeof message.content === "string" ? message.content : "",
     parts: (message, type) => Array.isArray(message.content) ? message.content.filter((part) => part.type === type) : [],
 
-    openImage(message, part) {
-      const done = this.parts(message, "image_task").filter((item) => item.url);
-      lightbox(done.map((item) => ({ src: item.url })), done.indexOf(part));
+    openImage(turn, part) {
+      const done = turn.parts.filter((item) => item.url);
+      lightbox(done.map((item) => ({ src: item.url })), done.findIndex((item) => item.index === part.index));
     },
 
     turnMeta(turn) {
       const { ratio, count } = turn.settings;
-      return `${turn.model} · ${ratio} · ${count} 张`;
+      return [turn.model, ratio, `${count} 张`].filter(Boolean).join(" · ");
     },
 
-    taskMeta(part) {
-      if (part.status === "success") return `${(part.duration_ms / 1000).toFixed(1)}s`;
-      if (part.status === "running") return `${part.elapsed_seconds.toFixed(1)}s`;
-      return part.status === "error" ? "生成失败" : "等待中";
+    taskState(turn, part) {
+      if (part.status === "submitting" && !this.submittingTurns.has(turn.id)) return "error";
+      if (part.status === "success" && !part.url) return "error";
+      return part.status;
+    },
+
+    taskLabel(turn, part) {
+      switch (this.taskState(turn, part)) {
+        case "error": return part.error || (part.status === "success" ? "图片已清理" : "提交结果未记录");
+        case "submitting": return "正在提交";
+        case "queued": return "排队中";
+        default: return progressLabels[part.progress] || "生成中";
+      }
+    },
+
+    taskMeta(turn, part) {
+      switch (this.taskState(turn, part)) {
+        case "success": return `${(part.duration / 1000).toFixed(1)}s`;
+        case "running": return `${(part.elapsed ?? 0).toFixed(1)}s`;
+        case "error": return "生成失败";
+        default: return "等待中";
+      }
     },
 
     lightbox,
@@ -983,7 +1298,7 @@ Alpine.data("chat", () => {
     follow(el) {
       const changed = this.activeId !== followed;
       followed = this.activeId;
-      if (!this.messages.length) return;
+      if (!this.turns.length) return;
       if (changed || el.scrollHeight - el.scrollTop - el.clientHeight < 120) this.$nextTick(() => el.scrollTop = el.scrollHeight);
     },
   };
