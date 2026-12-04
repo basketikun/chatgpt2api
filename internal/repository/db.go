@@ -89,6 +89,19 @@ func migrateSQLite(db *gorm.DB, models []any) error {
 				return err
 			}
 		}
+		// AddColumn 不会补索引：旧库升级后可能出现“列在、索引不在”，
+		// 这里按模型声明的索引逐一补齐（幂等）。
+		for _, index := range statement.Schema.ParseIndexes() {
+			if index.Option == "" && index.Class == "" && len(index.Fields) == 0 {
+				continue
+			}
+			if migrator.HasIndex(model, index.Name) {
+				continue
+			}
+			if err := migrator.CreateIndex(model, index.Name); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
