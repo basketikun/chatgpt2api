@@ -1013,19 +1013,21 @@ Alpine.data("accounts", () => {
     summary: null,
     items: [],
     types: [],
+    groups: [],
     total: 0,
     page: 1,
     size: 10,
     query: "",
     type: "",
     status: "",
+    groupName: "",
     loading: true,
     selected: [],
     busy: "",
     models: { open: false, loading: false, items: [] },
     detail: null,
     detailTab: "info",
-    edit: { open: false, account: null, status: "", proxy: "", saving: false, testing: false },
+    edit: { open: false, account: null, status: "", proxy: "", remark: "", groupName: "", saving: false, testing: false },
     imp: { open: false, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false },
 
     pools: null,
@@ -1044,6 +1046,7 @@ Alpine.data("accounts", () => {
       this.$watch("query", () => this.reload());
       this.$watch("type", () => this.reload());
       this.$watch("status", () => this.reload());
+      this.$watch("groupName", () => this.reload());
     },
 
     destroy() {
@@ -1053,10 +1056,10 @@ Alpine.data("accounts", () => {
     /* ---------- 账号 ---------- */
     async loadAccounts() {
       this.loading = true;
-      const params = new URLSearchParams({ page: this.page, page_size: this.size, query: this.query, type: this.type, status: this.status });
+      const params = new URLSearchParams({ page: this.page, page_size: this.size, query: this.query, type: this.type, status: this.status, group_name: this.groupName });
       try {
         const [summary, data] = await Promise.all([api("/api/accounts/summary"), api(`/api/accounts?${params}`)]);
-        Object.assign(this, { summary, items: data.items, types: data.types, total: data.total, selected: [] });
+        Object.assign(this, { summary, items: data.items, types: data.types, groups: data.groups ?? [], total: data.total, selected: [] });
       } catch (error) {
         toast(error.message);
       } finally {
@@ -1148,7 +1151,7 @@ Alpine.data("accounts", () => {
     },
 
     openEdit(account) {
-      this.edit = { open: true, account, status: account.status, proxy: account.proxy, saving: false, testing: false };
+      this.edit = { open: true, account, status: account.status, proxy: account.proxy, remark: account.remark ?? "", groupName: account.group_name ?? "", saving: false, testing: false };
     },
 
     async testProxy() {
@@ -1166,7 +1169,7 @@ Alpine.data("accounts", () => {
     async saveEdit() {
       this.edit.saving = true;
       try {
-        await api("/api/accounts/update", { method: "POST", body: { access_token: this.edit.account.access_token, status: this.edit.status, proxy: this.edit.proxy } });
+        await api("/api/accounts/update", { method: "POST", body: { access_token: this.edit.account.access_token, status: this.edit.status, proxy: this.edit.proxy, remark: this.edit.remark ?? "", group_name: this.edit.groupName ?? "" } });
         this.edit.open = false;
         await this.loadAccounts();
       } catch (error) {

@@ -551,7 +551,7 @@
                 <div class="row row-wrap">
                   <label class="input input-sm search-input">
                     <ui-icon name="search" class="icon-sm text-subtle"></ui-icon>
-                    <input type="search" placeholder="搜索邮箱" x-model.debounce.400ms="query">
+                    <input type="search" placeholder="搜索邮箱或备注" x-model.debounce.400ms="query">
                   </label>
                   <ui-select x-model="type">
                     <option value="">全部类型</option>
@@ -560,6 +560,11 @@
                   <ui-select x-model="status">
                     <option value="">全部状态</option>
                     <template x-for="item in Object.keys(statuses)" :key="item"><option :value="item" x-text="item"></option></template>
+                  </ui-select>
+                  <ui-select x-model="groupName">
+                    <option value="">全部分组</option>
+                    <option value="__ungrouped__">未分组</option>
+                    <template x-for="item in groups" :key="item"><option :value="item" x-text="item"></option></template>
                   </ui-select>
                 </div>
                 <div class="row" x-show="selected.length">
@@ -574,7 +579,7 @@
                   <thead>
                     <tr>
                       <th class="col-check"><input type="checkbox" class="checkbox checkbox-sm" aria-label="全选当前页" :checked="allSelected" @change="selected = $event.target.checked ? items.map((item) => item.access_token) : []"></th>
-                      <th>邮箱</th><th class="text-center">类型</th><th class="text-center">线路</th><th class="text-center">状态</th><th class="text-center">额度</th>
+                      <th>邮箱</th><th>备注</th><th class="text-center">分组</th><th class="text-center">类型</th><th class="text-center">线路</th><th class="text-center">状态</th><th class="text-center">额度</th>
                       <th class="text-center"><span class="row row-xs row-center">调用<span class="tooltip tooltip-bottom field-help" data-tip="进行中 / 成功 / 失败；空闲时进行中持续大于 0 说明有任务未正常结束"><ui-icon name="info" class="icon-sm"></ui-icon></span></span></th>
                       <th class="text-center">创建时间</th>
                       <th class="col-actions">操作</th>
@@ -585,6 +590,8 @@
                       <tr>
                         <td class="col-check"><input type="checkbox" class="checkbox checkbox-sm" aria-label="选择" :value="item.access_token" x-model="selected"></td>
                         <td class="text-strong" x-text="item.email || '—'"></td>
+                        <td class="text-muted" x-text="item.remark || '—'"></td>
+                        <td class="text-center"><span class="badge badge-sm badge-soft badge-info" x-show="item.group_name" x-text="item.group_name || ''"></span><span class="text-subtle" x-show="!item.group_name">—</span></td>
                         <td class="text-center"><span class="badge badge-sm badge-soft badge-info" x-text="item.type"></span></td>
                         <td class="text-center"><span class="row row-xs row-center"><span class="badge badge-sm badge-soft" x-show="item.is_codex">Codex</span><span class="badge badge-sm badge-soft">Web</span></span></td>
                         <td class="text-center"><span class="badge badge-sm badge-soft" :class="statuses[item.status]" x-text="item.status"></span></td>
@@ -694,6 +701,8 @@
                 <button type="button" class="btn btn-ghost btn-sm btn-square" aria-label="关闭" @click="detail = null"><ui-icon name="x" class="icon-sm"></ui-icon></button>
               </div>
               <dl class="kv" x-show="detailTab === 'info'">
+                <dt>备注名</dt><dd x-text="detail.remark || '—'"></dd>
+                <dt>分组</dt><dd x-text="detail.group_name || '未分组'"></dd>
                 <dt>用户 ID</dt><dd><span class="mono copyable" x-show="detail.user_id" x-text="detail.user_id" @click="$copy(detail.user_id)"></span><span x-show="!detail.user_id">—</span></dd>
                 <dt>账号 ID</dt><dd><span class="mono copyable" x-show="detail.account_id" x-text="detail.account_id" @click="$copy(detail.account_id)"></span><span x-show="!detail.account_id">—</span></dd>
                 <dt>类型</dt><dd><span class="badge badge-sm badge-soft badge-info" x-text="detail.type"></span></dd>
@@ -728,6 +737,17 @@
             <ui-select class="block" x-model="edit.status">
               <template x-for="item in Object.keys(statuses)" :key="item"><option :value="item" x-text="item"></option></template>
             </ui-select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="account-remark">备注名</label>
+            <input id="account-remark" class="input input-sm" x-model="edit.remark" maxlength="255" placeholder="例如：小号 / 客服号 / 主力号">
+          </div>
+          <div class="field">
+            <label class="field-label" for="account-group">分组</label>
+            <input id="account-group" class="input input-sm" x-model="edit.groupName" maxlength="64" list="account-group-options" placeholder="例如：免费号 / 付费号">
+            <datalist id="account-group-options">
+              <template x-for="item in groups" :key="item"><option :value="item"></option></template>
+            </datalist>
           </div>
           <div class="field">
             <label class="field-label" for="account-proxy">账号代理<span class="tooltip field-help" data-tip="留空时使用全局代理"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
