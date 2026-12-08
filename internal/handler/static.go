@@ -11,12 +11,14 @@ import (
 
 func Static(root string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+		path := c.Request.URL.Path
+		if strings.HasPrefix(path, "/api/") ||
+			c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
 			c.Status(http.StatusNotFound)
 			return
 		}
 		base, _ := filepath.Abs(root)
-		requested, _ := filepath.Abs(filepath.Join(base, filepath.FromSlash(strings.TrimPrefix(c.Request.URL.Path, "/"))))
+		requested, _ := filepath.Abs(filepath.Join(base, filepath.FromSlash(strings.TrimPrefix(path, "/"))))
 		if requested != base && !strings.HasPrefix(requested, base+string(os.PathSeparator)) {
 			c.Status(http.StatusNotFound)
 			return
@@ -27,7 +29,7 @@ func Static(root string) gin.HandlerFunc {
 			c.File(requested)
 			return
 		}
-		if strings.HasPrefix(c.Request.URL.Path, "/assets/") || filepath.Ext(c.Request.URL.Path) != "" {
+		if strings.HasPrefix(path, "/assets/") || filepath.Ext(path) != "" {
 			c.Status(http.StatusNotFound)
 			return
 		}
