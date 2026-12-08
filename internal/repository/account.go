@@ -15,6 +15,8 @@ type Account struct {
 	RefreshToken  string  `gorm:"type:text;not null"`
 	IDToken       string  `gorm:"type:text;not null"`
 	Email         *string `gorm:"size:255;uniqueIndex"`
+	Remark        *string `gorm:"size:255"`
+	GroupName     *string `gorm:"size:64;index"`
 	UserID        *string `gorm:"size:255"`
 	AccountID     string  `gorm:"size:255;not null"`
 	Type          string  `gorm:"size:32;not null;default:free"`
@@ -35,14 +37,17 @@ type Account struct {
 
 func (Account) TableName() string { return "accounts" }
 
-func (r *Repository) AccountPage(ctx context.Context, page int, pageSize int, query string, accountType string, status string) ([]Account, int64, []string, error) {
+// AccountPage 分页查询账号；query 同时匹配邮箱与备注，groupName 精确匹配分组。
+// groupName 传 UngroupedGroupFilter 时筛选未分组（NULL 或空字符串）账号。
+func (r *Repository) AccountPage(ctx context.Context, page int, pageSize int, query string, accountType string, status string, groupName string) ([]Account, int64, []string, []string, error) {
 	db := r.db.WithContext(ctx).Model(&Account{})
 	if query != "" {
 		operator := "LIKE"
 		if r.db.Dialector.Name() == "postgres" {
 			operator = "ILIKE"
 		}
-		db = db.Where("email "+operator+" ?", "%"+query+"%")
+		// 括号必须保留：否则后面的 AND 条件会被 OR 拆开
+		db = db.Where("(email "+operator+" ? OR remark "+operator+" ?)", "%"+query+"%", "%"+query+"%")
 	}
 	if accountType != "" {
 		db = db.Where("type = ?", accountType)
@@ -50,20 +55,35 @@ func (r *Repository) AccountPage(ctx context.Context, page int, pageSize int, qu
 	if status != "" {
 		db = db.Where("status = ?", status)
 	}
+	if groupName != "" {
+		if groupName == UngroupedGroupFilter {
+			db = db.Where("group_name IS NULL OR group_name = ''")
+		} else {
+			db = db.Where("group_name = ?", groupName)
+		}
+	}
 	var total int64
 	if err := db.Count(&total).Error; err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, nil, err
 	}
 	var items []Account
 	if err := db.Order("id").Offset((page - 1) * pageSize).Limit(pageSize).Find(&items).Error; err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, nil, err
 	}
 	var types []string
 	if err := r.db.WithContext(ctx).Model(&Account{}).Distinct().Order("type").Pluck("type", &types).Error; err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, nil, err
 	}
-	return items, total, types, nil
+	var groups []string
+	if err := r.db.WithContext(ctx).Model(&Account{}).Where("group_name IS NOT NULL AND group_name <> ''").Distinct().Order("group_name").Pluck("group_name", &groups).Error; err != nil {
+		return nil, 0, nil, nil, err
+	}
+	return items, total, types, groups, nil
 }
+
+// UngroupedGroupFilter 是列表筛选“未分组”时使用的伪分组名；
+// 真实分组名在保存前会被 TrimSpace 且不允许为空，因此不会与它冲突。
+const UngroupedGroupFilter = "__ungrouped__"
 
 func (r *Repository) Accounts(ctx context.Context) ([]Account, error) {
 	var items []Account

@@ -30,8 +30,8 @@ func NewAccountService(repo *repository.Repository, proxy *ProxyService) *Accoun
 	return &AccountService{repo: repo, proxy: proxy}
 }
 
-func (s *AccountService) List(ctx context.Context, page int, pageSize int, query string, accountType string, status string) ([]repository.Account, int64, []string, error) {
-	return s.repo.AccountPage(ctx, page, pageSize, query, accountType, status)
+func (s *AccountService) List(ctx context.Context, page int, pageSize int, query string, accountType string, status string, groupName string) ([]repository.Account, int64, []string, []string, error) {
+	return s.repo.AccountPage(ctx, page, pageSize, query, accountType, status, groupName)
 }
 
 func (s *AccountService) Add(ctx context.Context, items []repository.Account) (int, int, int, []map[string]string, error) {
@@ -472,6 +472,14 @@ func mergeImportedAccount(current repository.Account, incoming repository.Accoun
 	}
 	if incoming.Proxy == "" {
 		incoming.Proxy = current.Proxy
+	}
+	// 备注和分组只在导入数据带值时覆盖：重新导入一份只有 token 的数据
+	// 不应清掉用户手工维护的备注/分组。
+	if incoming.Remark == nil || strings.TrimSpace(*incoming.Remark) == "" {
+		incoming.Remark = current.Remark
+	}
+	if incoming.GroupName == nil || strings.TrimSpace(*incoming.GroupName) == "" {
+		incoming.GroupName = current.GroupName
 	}
 	if incoming.Remaining == 0 {
 		incoming.Remaining = current.Remaining
