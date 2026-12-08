@@ -1738,7 +1738,7 @@ Alpine.data("settings", () => ({
   egressModes: [["direct", "直连"], ["single_proxy", "单代理 / WARP"]],
   clearanceModes: [["none", "不启用"], ["manual", "手动 Cookie"], ["flaresolverr", "FlareSolverr"]],
   imageNumbers: [
-    { key: "image_retention_days", label: "图片保留时间", desc: "超过该天数的生成图片会被自动清理。", unit: "天" },
+    { key: "image_retention_days", label: "图片保存时长", desc: "超过该天数的本机和 WebDAV 图片会自动清理。", unit: "天" },
     { key: "image_poll_timeout_secs", label: "图片轮询超时", desc: "等待单次图片生成结果的最长时间。", unit: "秒" },
     { key: "image_account_concurrency", label: "单账号图片并发", desc: "同一账号同时进行的图片任务数量上限。", unit: "个" },
     { key: "image_account_retries", label: "失败换号重试", desc: "生图失败（内容违规除外）时更换账号重试的次数，0 为不重试。", unit: "次" },

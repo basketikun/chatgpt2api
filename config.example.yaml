@@ -61,7 +61,7 @@ proxy_runtime:
 
 # 图片配置
 image:
-  # 图片文件本地保留天数
+  # 生成图片保留天数，超期后自动清理本机和 WebDAV 图片
   retention_days: 30
   # 图片任务轮询超时（秒）
   poll_timeout_secs: 300
