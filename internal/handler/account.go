@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	"github.com/basketikun/chatgpt2api/internal/service"
@@ -23,6 +24,7 @@ func (h *AccountHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.DELETE("/accounts", h.delete)
 	router.POST("/accounts/update", h.update)
 	router.POST("/accounts/quota/refresh", h.refreshQuota)
+	router.POST("/accounts/cooldown/clear", h.clearCooldown)
 }
 
 func (h *AccountHandler) list(c *gin.Context) {
@@ -32,9 +34,11 @@ func (h *AccountHandler) list(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}
+	now := time.Now().UTC()
+	dailyLimit := h.service.DailyLimit()
 	responses := make([]AccountResponse, 0, len(items))
 	for _, item := range items {
-		responses = append(responses, toAccountResponse(item))
+		responses = append(responses, toAccountResponse(item, dailyLimit, now))
 	}
 	c.JSON(http.StatusOK, gin.H{"items": responses, "total": total, "page": page, "page_size": pageSize, "types": types})
 }
@@ -79,9 +83,17 @@ func (h *AccountHandler) update(c *gin.Context) {
 		values["type"] = *body.Type
 	}
 	if body.Status != nil {
+		if *body.Status == "限流" {
+			writeError(c, http.StatusBadRequest, errors.New("限流由上游反馈自动管理，手动状态仅支持 正常 / 异常 / 禁用"))
+			return
+		}
 		values["status"] = *body.Status
 	}
 	if body.Quota != nil {
+		if *body.Quota < 0 {
+			writeError(c, http.StatusBadRequest, errors.New("额度不能为负数"))
+			return
+		}
 		values["quota"] = *body.Quota
 	}
 	if body.Proxy != nil {
@@ -101,11 +113,13 @@ func (h *AccountHandler) update(c *gin.Context) {
 		return
 	}
 	items, _, _, err := h.service.List(c.Request.Context(), 1, 1000000, "", "", "")
+	now := time.Now().UTC()
+	dailyLimit := h.service.DailyLimit()
 	responses := make([]AccountResponse, 0, len(items))
 	for _, account := range items {
-		responses = append(responses, toAccountResponse(account))
+		responses = append(responses, toAccountResponse(account, dailyLimit, now))
 	}
-	writeResult(c, gin.H{"item": toAccountResponse(item), "items": responses}, err)
+	writeResult(c, gin.H{"item": toAccountResponse(item, dailyLimit, now), "items": responses}, err)
 }
 
 func (h *AccountHandler) refreshQuota(c *gin.Context) {
@@ -123,15 +137,77 @@ func (h *AccountHandler) refreshQuota(c *gin.Context) {
 		writeResult(c, nil, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"item": toAccountResponse(item)})
+	c.JSON(http.StatusOK, gin.H{"item": toAccountResponse(item, h.service.DailyLimit(), time.Now().UTC())})
+}
+
+func (h *AccountHandler) clearCooldown(c *gin.Context) {
+	var body AccountQuotaRequest
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请选择要解除冷却的账号"))
+		return
+	}
+	item, err := h.service.ClearCooldown(c.Request.Context(), body.AccessToken)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, errors.New("账号不存在"))
+		return
+	}
+	if err != nil {
+		writeResult(c, nil, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"item": toAccountResponse(item, h.service.DailyLimit(), time.Now().UTC())})
 }
 
 func accountFromRequest(r AccountRequest) repository.Account {
 	return repository.Account{AccessToken: r.AccessToken, RefreshToken: r.RefreshToken, IDToken: r.IDToken, Email: r.Email, UserID: r.UserID, AccountID: r.AccountID, Type: r.Type, IsCodex: r.IsCodex, Status: r.Status, Quota: r.Quota, Proxy: r.Proxy, Remaining: r.Remaining, ResetAfter: r.ResetAfter, Success: r.Success, Fail: r.Fail, LastUsedAt: r.LastUsedAt, LastRefreshAt: r.LastRefreshAt, LastError: r.LastError, CreatedAt: r.CreatedAt}
 }
 
-func toAccountResponse(item repository.Account) AccountResponse {
-	return AccountResponse{AccountRequest: AccountRequest{AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt}, ImageInflight: item.ImageInflight}
+func unixToRFC3339Ptr(ts int64, nowUnix int64) *string {
+	if ts <= nowUnix || ts <= 1 {
+		return nil
+	}
+	s := time.Unix(ts, 0).UTC().Format(time.RFC3339)
+	return &s
+}
+
+func toAccountResponse(item repository.Account, dailyLimit int, now time.Time) AccountResponse {
+	effectiveStatus, cooldownKind := item.EffectiveStatus(dailyLimit, now)
+	nowUnix := now.Unix()
+	todayCount := item.TodayImageCount(now)
+	todayDate := repository.ShanghaiDay(now)
+	return AccountResponse{
+		AccountRequest: AccountRequest{
+			AccessToken:   item.AccessToken,
+			RefreshToken:  item.RefreshToken,
+			IDToken:       item.IDToken,
+			Email:         item.Email,
+			UserID:        item.UserID,
+			AccountID:     item.AccountID,
+			Type:          item.Type,
+			IsCodex:       item.IsCodex,
+			Status:        item.Status,
+			Quota:         item.Quota,
+			Proxy:         item.Proxy,
+			Remaining:     item.Remaining,
+			ResetAfter:    item.ResetAfter,
+			Success:       item.Success,
+			Fail:          item.Fail,
+			LastUsedAt:    item.LastUsedAt,
+			LastRefreshAt: item.LastRefreshAt,
+			LastError:     item.LastError,
+			CreatedAt:     item.CreatedAt,
+		},
+		ImageInflight:       item.ImageInflight,
+		UploadInflight:      item.UploadInflight,
+		EffectiveStatus:     effectiveStatus,
+		CooldownKind:        cooldownKind,
+		ImageCooldownUntil:  unixToRFC3339Ptr(item.ImageCooldownUntil, nowUnix),
+		UploadCooldownUntil: unixToRFC3339Ptr(item.UploadCooldownUntil, nowUnix),
+		CooldownReason:      item.CooldownReason,
+		DailyImageCount:     todayCount,
+		DailyImageDate:      todayDate,
+		DailyImageLimit:     dailyLimit,
+	}
 }
 
 func intQuery(value string, fallback int) int {
@@ -171,7 +247,16 @@ type AccountRequest struct {
 // AccountResponse is the account representation returned by the API.
 type AccountResponse struct {
 	AccountRequest
-	ImageInflight int `json:"image_inflight"`
+	ImageInflight       int     `json:"image_inflight"`
+	UploadInflight      int     `json:"upload_inflight"`
+	EffectiveStatus     string  `json:"effective_status"`
+	CooldownKind        string  `json:"cooldown_kind"`
+	ImageCooldownUntil  *string `json:"image_cooldown_until"`
+	UploadCooldownUntil *string `json:"upload_cooldown_until"`
+	CooldownReason      *string `json:"cooldown_reason"`
+	DailyImageCount     int     `json:"daily_image_count"`
+	DailyImageDate      string  `json:"daily_image_date"`
+	DailyImageLimit     int     `json:"daily_image_limit"`
 }
 
 // DeleteAccountsRequest contains the access tokens of accounts to remove.

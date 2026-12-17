@@ -50,6 +50,7 @@ type ImageSettings struct {
 	PollInitialWaitSeconds float64      `yaml:"poll_initial_wait_secs" json:"poll_initial_wait_secs"`
 	AccountConcurrency     int          `yaml:"account_concurrency" json:"account_concurrency"`
 	AccountRetries         int          `yaml:"account_retries" json:"account_retries"`
+	AccountDailyLimit      int          `yaml:"account_daily_limit" json:"account_daily_limit"`
 	CodexModel             string       `yaml:"codex_model" json:"codex_model"`
 	CodexImageModel        string       `yaml:"codex_image_model" json:"codex_image_model"`
 	MinFreeMB              int          `yaml:"min_free_mb" json:"min_free_mb"`
@@ -170,7 +171,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	if account == nil {
 		account = map[string]any{}
 	}
-	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
+	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_account_daily_limit": "account_daily_limit", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
 	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
 	for field, key := range imageFields {
 		if value, ok := values[field]; ok {
@@ -237,6 +238,7 @@ func (c *Config) publicLocked() map[string]any {
 	result["image_poll_initial_wait_secs"] = c.Image.PollInitialWaitSeconds
 	result["image_account_concurrency"] = c.Image.AccountConcurrency
 	result["image_account_retries"] = c.Image.AccountRetries
+	result["image_account_daily_limit"] = c.Image.AccountDailyLimit
 	result["image_codex_model"] = c.Image.CodexModel
 	result["image_codex_image_model"] = c.Image.CodexImageModel
 	result["image_min_free_mb"] = c.Image.MinFreeMB
@@ -292,4 +294,3 @@ func preserveClearance(current any, incoming any) any {
 	delete(clearance, "has_cf_clearance")
 	return next
 }
-

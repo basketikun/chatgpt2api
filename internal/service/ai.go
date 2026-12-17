@@ -23,6 +23,7 @@ import (
 
 	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/protocol"
+	"github.com/basketikun/chatgpt2api/internal/repository"
 	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 	"github.com/disintegration/imaging"
 )
@@ -73,6 +74,7 @@ type ImageError struct {
 	Param          any
 	ConversationID string
 	AccountEmail   string
+	RetryAfter     int
 }
 
 func (e *ImageError) Error() string { return e.Err.Error() }
@@ -260,84 +262,218 @@ func (s *AIService) StoreProtocol(key string, stream bool, value any) {
 	s.cache[key] = cachedProtocol{Value: data, ExpiresAt: now.Add(time.Duration(s.config.Cache.TTLSeconds) * time.Second)}
 }
 
-// generateImage 选一个账号生成一张图；retryable 表示换号重试可能成功（内容违规和没有可用额度不会重试）。
-func (s *AIService) generateImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int) (ImageResult, bool, error) {
-	token, err := s.accounts.ImageToken(ctx, callLog.identity.Routes, callLog.identity.Plans)
+// generateImage 选一个账号生成一张图；accountSwitched 表示因账号限流/上传429/401需切换其他账号，retryable 表示换号重试可能成功。
+func (s *AIService) generateImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int, excludedIDs []int64) (ImageResult, int64, bool, bool, error) {
+	needUpload := len(request.Images) > 0
+	lease, err := s.accounts.AcquireImageLease(ctx, callLog.identity.Routes, callLog.identity.Plans, needUpload, excludedIDs)
 	if err != nil {
-		return ImageResult{}, false, newImageError(err)
+		return ImageResult{}, 0, false, false, newImageError(err)
 	}
-	success := false
-	defer func() { s.accounts.ReleaseImageToken(context.Background(), token, success) }()
-	account, _ := s.accounts.Account(ctx, token)
-	codex := account.IsCodex && slices.Contains(callLog.identity.Routes, "codex")
-	email := ""
-	if account.Email != nil {
-		email = *account.Email
-	}
+	outcome := repository.ImageOutcome{Kind: repository.ImageOutcomeFail}
+	defer func() {
+		outcome.Now = time.Now().UTC()
+		s.accounts.FinishImageLease(context.Background(), lease, outcome)
+	}()
+
+	codex := lease.IsCodex && slices.Contains(callLog.identity.Routes, "codex")
+	email := lease.Email
+	activeToken := lease.AccessToken
 	callLog.Update(map[string]any{"account_email": email})
 	callLog.Add("已选择上游账号", map[string]any{"account_email": email, "position": index})
+
 	var data []byte
 	conversationID := ""
+
 	if codex {
 		encoded := make([]string, 0, len(request.Images))
 		for _, image := range request.Images {
 			encoded = append(encoded, base64.StdEncoding.EncodeToString(image))
 		}
 		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index})
-		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
-		if err == nil {
-			callLog.Add("Codex 图片生成完成", map[string]any{"position": index})
+		data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+		if err != nil && invalidTokenError(err) {
+			refreshed, authFailed, refreshErr := s.accounts.RefreshTokenAfter401(ctx, lease)
+			if refreshErr == nil && refreshed != "" && refreshed != activeToken {
+				activeToken = refreshed
+				data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+			} else if authFailed {
+				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				imageErr := newImageError(err)
+				imageErr.AccountEmail = email
+				return ImageResult{}, lease.AccountID, true, true, imageErr
+			}
 		}
+		if err != nil {
+			if invalidTokenError(err) {
+				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				imageErr := newImageError(err)
+				imageErr.AccountEmail = email
+				return ImageResult{}, lease.AccountID, true, true, imageErr
+			}
+			if decision := ClassifyUpstreamLimitError(err, time.Now().UTC()); decision.Matched {
+				if decision.OutcomeKind != 0 {
+					outcome = repository.ImageOutcome{
+						Kind:            decision.OutcomeKind,
+						CooldownUntil:   decision.CooldownUntil,
+						DefaultBackoffs: decision.DefaultBackoffs,
+						Reason:          decision.Reason,
+					}
+				}
+				imageErr := &ImageError{
+					Err:          err,
+					Status:       decision.HTTPStatus,
+					Type:         decision.ErrorType,
+					Code:         decision.ErrorCode,
+					AccountEmail: email,
+					RetryAfter:   decision.RetryAfterSecs,
+				}
+				return ImageResult{}, lease.AccountID, decision.OutcomeKind != 0, decision.Retryable, imageErr
+			}
+			imageErr := newImageError(err)
+			imageErr.AccountEmail = email
+			// Codex 仅对明确的 HTTP 建连前/非2xx 错误换号重试，避免流中途断开导致重复生图。
+			var httpErr *chatgpt.UpstreamHTTPError
+			codexRetryable := errors.As(err, &httpErr) && imageRetryable(imageErr)
+			return ImageResult{}, lease.AccountID, false, codexRetryable, imageErr
+		}
+		callLog.Add("Codex 图片生成完成", map[string]any{"position": index})
 	} else {
-		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+		buildMessage := func() map[string]any {
+			content := []any{map[string]any{"type": "text", "text": imagePrompt(request.Prompt, request.Size, request.Quality)}}
+			for imageIndex, image := range request.Images {
+				content = append(content, map[string]any{"type": "image", "data": image, "name": imageValue(request.ImageNames, imageIndex, "image.png"), "mime": imageValue(request.ImageMIMEs, imageIndex, "image/png")})
+			}
+			msg := map[string]any{"role": "user", "content": content}
+			if settings := imageGenerationSettings(request.Size); settings != nil {
+				msg["image_generation_settings"] = settings
+			}
+			return msg
+		}
+		client := chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader)
 		callLog.Add("请求上游对话", map[string]any{"position": index, "model": s.config.DefaultModel})
-		content := []any{map[string]any{"type": "text", "text": imagePrompt(request.Prompt, request.Size, request.Quality)}}
-		for imageIndex, image := range request.Images {
-			content = append(content, map[string]any{"type": "image", "data": image, "name": imageValue(request.ImageNames, imageIndex, "image.png"), "mime": imageValue(request.ImageMIMEs, imageIndex, "image/png")})
-		}
-		message := map[string]any{"role": "user", "content": content}
-		if settings := imageGenerationSettings(request.Size); settings != nil {
-			message["image_generation_settings"] = settings
-		}
 		policyText := strings.Builder{}
-		conversationID, err = client.StartConversation(ctx, []map[string]any{message}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
+		conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
 			policyText.WriteString(value)
 			return nil
 		})
-		if err == nil && policyText.Len() > 0 {
-			// 生成图片后助手也会附带说明文字，只有会话里没有图片时才视为拒绝
-			var ids []string
-			if ids, err = client.ImageIDs(ctx, conversationID); err == nil && len(ids) == 0 {
-				err = &ImageError{Err: errors.New(policyText.String()), Status: 400, Type: "invalid_request_error", Code: "content_policy_violation"}
+		if err != nil && conversationID == "" && invalidTokenError(err) {
+			refreshed, authFailed, refreshErr := s.accounts.RefreshTokenAfter401(ctx, lease)
+			if refreshErr == nil && refreshed != "" && refreshed != activeToken {
+				activeToken = refreshed
+				client = chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader)
+				policyText.Reset()
+				conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
+					policyText.WriteString(value)
+					return nil
+				})
+			} else if authFailed {
+				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				imageErr := newImageError(err)
+				imageErr.AccountEmail = email
+				return ImageResult{}, lease.AccountID, true, true, imageErr
 			}
 		}
+		if err != nil {
+			if invalidTokenError(err) {
+				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				imageErr := newImageError(err)
+				imageErr.AccountEmail = email
+				return ImageResult{}, lease.AccountID, true, conversationID == "", imageErr
+			}
+			if decision := ClassifyUpstreamLimitError(err, time.Now().UTC()); decision.Matched {
+				if decision.OutcomeKind != 0 {
+					outcome = repository.ImageOutcome{
+						Kind:            decision.OutcomeKind,
+						CooldownUntil:   decision.CooldownUntil,
+						DefaultBackoffs: decision.DefaultBackoffs,
+						Reason:          decision.Reason,
+					}
+				}
+				imageErr := &ImageError{
+					Err:          err,
+					Status:       decision.HTTPStatus,
+					Type:         decision.ErrorType,
+					Code:         decision.ErrorCode,
+					AccountEmail: email,
+					RetryAfter:   decision.RetryAfterSecs,
+				}
+				return ImageResult{}, lease.AccountID, decision.OutcomeKind != 0, decision.Retryable, imageErr
+			}
+			imageErr := newImageError(err)
+			imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
+			return ImageResult{}, lease.AccountID, false, conversationID == "" && imageRetryable(imageErr), imageErr
+		}
+
+		var ids []string
+		if policyText.Len() > 0 {
+			textDecision := ClassifyAssistantNoImageText(policyText.String(), time.Now().UTC())
+			if textDecision.Kind != AssistantTextUnknown {
+				// 明确识别到拒图/限流/故障文案后，先核实一次会话中确实没有图片，再做精准分类与冷却
+				ids, err = client.ImageIDs(ctx, conversationID)
+				if err == nil && len(ids) == 0 {
+					switch textDecision.Kind {
+					case AssistantTextContentPolicy:
+						imageErr := &ImageError{Err: errors.New(policyText.String()), Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "content_policy_violation", AccountEmail: email}
+						return ImageResult{}, lease.AccountID, false, false, imageErr
+					case AssistantTextImageQuota:
+						outcome = repository.ImageOutcome{
+							Kind:            repository.ImageOutcomeImageCooldown,
+							CooldownUntil:   textDecision.CooldownUntil,
+							DefaultBackoffs: textDecision.DefaultBackoffs,
+							Reason:          textDecision.Reason,
+						}
+						imageErr := &ImageError{Err: errors.New(policyText.String()), Status: http.StatusTooManyRequests, Type: "insufficient_quota", Code: "insufficient_quota", AccountEmail: email, RetryAfter: textDecision.RetryAfterSecs}
+						return ImageResult{}, lease.AccountID, true, true, imageErr
+					case AssistantTextImageRateLimit:
+						outcome = repository.ImageOutcome{
+							Kind:            repository.ImageOutcomeImageCooldown,
+							CooldownUntil:   textDecision.CooldownUntil,
+							DefaultBackoffs: textDecision.DefaultBackoffs,
+							Reason:          textDecision.Reason,
+						}
+						imageErr := &ImageError{Err: errors.New(policyText.String()), Status: http.StatusTooManyRequests, Type: "rate_limit_error", Code: "rate_limit_exceeded", AccountEmail: email, RetryAfter: textDecision.RetryAfterSecs}
+						return ImageResult{}, lease.AccountID, true, true, imageErr
+					case AssistantTextTechnicalError:
+						imageErr := &ImageError{Err: errors.New(policyText.String()), Status: http.StatusBadGateway, Type: "server_error", Code: "upstream_error", AccountEmail: email}
+						return ImageResult{}, lease.AccountID, false, true, imageErr
+					}
+				}
+			}
+		}
+
 		if err == nil {
 			callLog.Update(map[string]any{"conversation_id": conversationID})
 			callLog.Add("上游对话已结束", map[string]any{"conversation_id": conversationID, "position": index})
-			callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
-			var ids []string
-			ids, err = client.PollImages(ctx, conversationID)
+			if len(ids) == 0 {
+				callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
+				ids, err = client.PollImages(ctx, conversationID)
+			}
 			if err == nil {
 				callLog.Add("获取到上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
 				data, err = client.Download(ctx, conversationID, ids[0])
+			} else if policyText.Len() > 0 {
+				// 未知助手文案经过完整轮询后仍无图片，返回原文本但不盲目重复生图
+				imageErr := &ImageError{Err: errors.New(policyText.String()), Status: http.StatusBadGateway, Type: "server_error", Code: "upstream_error", ConversationID: conversationID, AccountEmail: email}
+				return ImageResult{}, lease.AccountID, false, false, imageErr
 			}
 		}
 	}
+
 	if err != nil {
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
-		return ImageResult{}, imageRetryable(imageErr), imageErr
+		return ImageResult{}, lease.AccountID, false, conversationID == "" && imageRetryable(imageErr), imageErr
 	}
 	stored, err := s.images.Save(ctx, data, request.BaseURL)
 	if err != nil {
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
-		return ImageResult{}, true, imageErr
+		return ImageResult{}, lease.AccountID, false, false, imageErr
 	}
 	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, RevisedPrompt: request.Prompt}
 	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL})
-	success = true
-	return result, false, nil
+	outcome = repository.ImageOutcome{Kind: repository.ImageOutcomeSuccess}
+	return result, lease.AccountID, false, false, nil
 }
 
 func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
@@ -365,17 +501,48 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		wait.Add(1)
 		go func(index int) {
 			defer wait.Done()
-			for attempt := 0; ; attempt++ {
-				result, retryable, err := s.generateImage(ctx, request, callLog, index)
+			excludedIDs := []int64{}
+			excludedSet := map[int64]bool{}
+			accountSwitches := 0
+			transientAttempts := 0
+			maxAccountSwitches := max(10, s.config.Image.AccountRetries+1)
+			var lastLimitErr *ImageError
+			for {
+				result, accountID, accountSwitched, retryable, err := s.generateImage(ctx, request, callLog, index, excludedIDs)
 				if err == nil {
 					results[index] = result
 					return
 				}
-				if !retryable || attempt >= s.config.Image.AccountRetries || ctx.Err() != nil {
+				if accountID > 0 && !excludedSet[accountID] {
+					excludedSet[accountID] = true
+					excludedIDs = append(excludedIDs, accountID)
+				}
+				var ie *ImageError
+				if errors.As(err, &ie) && ie.Status == http.StatusTooManyRequests {
+					lastLimitErr = ie
+				}
+				if !retryable || ctx.Err() != nil {
+					if ie != nil && ie.Code == "insufficient_quota" && ie.RetryAfter == 0 && lastLimitErr != nil && lastLimitErr.RetryAfter > 0 {
+						ie.RetryAfter = lastLimitErr.RetryAfter
+					}
 					errs <- err
 					return
 				}
-				callLog.Add("更换账号重试", map[string]any{"position": index, "attempt": attempt + 1, "error": err.Error()})
+				if accountSwitched {
+					accountSwitches++
+					if accountSwitches >= maxAccountSwitches {
+						errs <- err
+						return
+					}
+					callLog.Add("账号限流切换其他账号重试", map[string]any{"position": index, "switch": accountSwitches, "error": err.Error()})
+					continue
+				}
+				if transientAttempts >= s.config.Image.AccountRetries {
+					errs <- err
+					return
+				}
+				transientAttempts++
+				callLog.Add("更换账号重试", map[string]any{"position": index, "attempt": transientAttempts, "error": err.Error()})
 			}
 		}(index)
 	}

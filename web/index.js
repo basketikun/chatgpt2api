@@ -585,6 +585,8 @@ Alpine.data("chat", () => {
     audio: null,
     recording: false,
     quota: null,
+    todayImages: null,
+    dailyLimit: 0,
     settings: { ratio: "1:1", count: 1 },
     input: "",
     images: [],
@@ -609,10 +611,19 @@ Alpine.data("chat", () => {
       recorder?.stream.getTracks().forEach((track) => track.stop());
     },
 
+    get quotaLabel() {
+      if (this.todayImages === null) return "今日生图 —";
+      if (this.dailyLimit > 0 && this.quota !== null) return `今日 ${fmtNumber(this.todayImages)} · 剩 ${fmtNumber(this.quota)}`;
+      return `今日生图 ${fmtNumber(this.todayImages)}`;
+    },
+
     async loadQuota() {
       if (session.get().role !== "admin") return;
       try {
-        this.quota = (await api("/api/accounts/summary")).quota;
+        const s = await api("/api/accounts/summary");
+        this.quota = s.quota;
+        this.todayImages = s.today_images ?? 0;
+        this.dailyLimit = s.daily_limit ?? 0;
       } catch (error) {
         toast(error.message);
       }
@@ -1007,7 +1018,9 @@ Alpine.data("accounts", () => {
 
   return {
     tab: "accounts",
-    statuses: { 正常: "badge-success", 限流: "badge-warning", 异常: "badge-error", 禁用: "badge-neutral" },
+    statuses: { 正常: "badge-success", 限流: "badge-warning", 生图冷却: "badge-warning", 上传冷却: "badge-warning", 达日上限: "badge-warning", 异常: "badge-error", 禁用: "badge-neutral" },
+    filterStatuses: ["正常", "限流", "生图冷却", "上传冷却", "达日上限", "异常", "禁用"],
+    editStatuses: ["正常", "异常", "禁用"],
     jobStatus: JOB_STATUS,
 
     summary: null,
@@ -1070,11 +1083,11 @@ Alpine.data("accounts", () => {
     },
 
     get metrics() {
-      const { total, active, limited, abnormal, disabled, quota, inflight } = this.summary;
+      const { total, active, limited, abnormal, disabled, inflight, today_images = 0, daily_limit = 0 } = this.summary;
       return [
         { label: "账号总数", icon: "users-round", value: total, meta: `禁用 ${disabled}` },
-        { label: "正常账号", icon: "circle-check", value: active, meta: `限流 ${limited} · 异常 ${abnormal}` },
-        { label: "剩余额度", icon: "coins", value: quota, meta: "全部账号合计" },
+        { label: "可用账号", icon: "circle-check", value: active, meta: `冷却/受限 ${limited} · 异常 ${abnormal}` },
+        { label: "今日生图", icon: "coins", value: today_images, meta: daily_limit > 0 ? `单号软上限 ${daily_limit} 张/日` : "不限张数 · 动态冷却" },
         { label: "进行中", icon: "activity", value: inflight, meta: "正在生成的图片" },
       ];
     },
@@ -1123,6 +1136,47 @@ Alpine.data("accounts", () => {
       }
     },
 
+    hasCooldown(account) {
+      return Boolean(account && (account.image_cooldown_until || account.upload_cooldown_until));
+    },
+
+    dailyText(account) {
+      if (!account) return "—";
+      const used = Math.max(0, account.daily_image_count || 0);
+      return account.daily_image_limit > 0 ? `${used} / ${account.daily_image_limit}` : `${used} 张`;
+    },
+
+    cooldownText(account) {
+      if (!account) return "";
+      const parts = [];
+      if (account.image_cooldown_until) parts.push(`生图 ${this.resetText(account.image_cooldown_until)}`);
+      if (account.upload_cooldown_until) parts.push(`上传 ${this.resetText(account.upload_cooldown_until)}`);
+      return parts.join(" · ");
+    },
+
+    cooldownTip(account) {
+      if (!account) return "";
+      const lines = [];
+      if (account.image_cooldown_until) lines.push(`生图冷却至 ${fmtTime(account.image_cooldown_until)}`);
+      if (account.upload_cooldown_until) lines.push(`上传冷却至 ${fmtTime(account.upload_cooldown_until)}`);
+      if (account.cooldown_reason) lines.push(account.cooldown_reason);
+      return lines.join("；");
+    },
+
+    async clearCooldown(account) {
+      this.busy = account.access_token;
+      try {
+        const data = await api("/api/accounts/cooldown/clear", { method: "POST", body: { access_token: account.access_token } });
+        if (this.detail && this.detail.access_token === account.access_token && data.item) this.detail = data.item;
+        toast("已解除该账号冷却", "info");
+        await this.loadAccounts();
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.busy = "";
+      }
+    },
+
     async refreshQuota(account) {
       this.busy = account.access_token;
       try {
@@ -1148,7 +1202,8 @@ Alpine.data("accounts", () => {
     },
 
     openEdit(account) {
-      this.edit = { open: true, account, status: account.status, proxy: account.proxy, saving: false, testing: false };
+      const editableStatus = this.editStatuses.includes(account.status) ? account.status : "正常";
+      this.edit = { open: true, account, status: editableStatus, proxy: account.proxy, saving: false, testing: false };
     },
 
     async testProxy() {
@@ -1718,7 +1773,7 @@ Alpine.data("logs", () => {
 const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts"] },
-  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result"] },
+  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "image_account_daily_limit", "remove_conversation_after_result"] },
   { key: "storage", label: "图片存储", fields: ["image_storage"] },
   { key: "proxy", label: "网络代理", fields: ["proxy"] },
   { key: "clearance", label: "FlareSolverr", fields: ["proxy_runtime"] },
@@ -1742,6 +1797,7 @@ Alpine.data("settings", () => ({
     { key: "image_poll_timeout_secs", label: "图片轮询超时", desc: "等待单次图片生成结果的最长时间。", unit: "秒" },
     { key: "image_account_concurrency", label: "单账号图片并发", desc: "同一账号同时进行的图片任务数量上限。", unit: "个" },
     { key: "image_account_retries", label: "失败换号重试", desc: "生图失败（内容违规除外）时更换账号重试的次数，0 为不重试。", unit: "次" },
+    { key: "image_account_daily_limit", label: "单号每日生图软上限", desc: "按北京时间自然日统计的保护上限，0 表示不限制（推荐，由上游真实反馈动态冷却）。", unit: "张" },
   ],
   clearanceNumbers: [
     { key: "timeout_sec", label: "获取超时", desc: "单次获取通行凭证允许等待的最长时间。" },
