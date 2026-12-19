@@ -7,9 +7,9 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
-	"io"
 	"image"
 	"image/png"
+	"io"
 	"mime"
 	"os"
 	"path/filepath"
@@ -491,7 +491,37 @@ func (s *ImageService) CleanupExpired(ctx context.Context) error {
 		})
 		s.cleanupEmptyDirs()
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	items, err := s.repo.Files(ctx, "image")
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		if !imageCreatedBefore(item, cutoffTime) {
+			continue
+		}
+		if _, err := s.Delete(ctx, item.Path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func imageCreatedBefore(item repository.File, cutoff time.Time) bool {
+	for _, value := range []struct {
+		text   string
+		layout string
+	}{
+		{item.CreatedAt, "2006-01-02 15:04:05"},
+		{item.Date, "2006-01-02"},
+	} {
+		if createdAt, err := time.ParseInLocation(value.layout, value.text, time.Local); err == nil {
+			return createdAt.Before(cutoff)
+		}
+	}
+	return false
 }
 
 func (s *ImageService) path(rel string) (string, error) {
