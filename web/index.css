@@ -964,6 +964,24 @@ ui-select > button:disabled, ui-date > button:disabled {
   box-shadow: var(--shadow-popover);
 }
 
+/* 兼容不支持原生 Popover API 的浏览器（如 Safari < 17） */
+html.no-popover [popover] {
+  display: none;
+}
+
+html.no-popover [popover][data-popover-open] {
+  display: block;
+  position: fixed;
+  inset: auto;
+  z-index: 1000;
+  margin: 0;
+  color: var(--color-text);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-popover);
+  box-shadow: var(--shadow-popover);
+}
+
 .dropdown-option {
   display: flex;
   align-items: center;
@@ -1203,6 +1221,31 @@ ui-pager {
   white-space: normal;
 }
 
+/* 兼容 Safari < 17.4：daisyUI 将 .modal 打开态与 :popover-open 写在同一选择器列表，旧 WebKit 会整条丢弃 */
+dialog.modal::backdrop {
+  display: none;
+}
+
+.modal.modal-open,
+.modal[open] {
+  pointer-events: auto;
+  visibility: visible;
+  opacity: 1;
+  background-color: var(--color-overlay);
+}
+
+.modal.modal-open > .modal-box,
+.modal[open] > .modal-box {
+  opacity: 1;
+  translate: 0;
+  scale: 1;
+}
+
+:root:has(.modal.modal-open),
+:root:has(.modal[open]) {
+  --page-scroll-lock: ;
+}
+
 /* 弹窗不铺满屏幕：限制宽高，内容多时分 Tab，超出部分在弹窗内滚动 */
 .modal-box {
   max-width: 560px;
@@ -1265,7 +1308,7 @@ ui-pager {
 }
 
 .modal-backdrop {
-  background: var(--color-overlay);
+  background: transparent;
 }
 
 .alert {

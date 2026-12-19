@@ -214,7 +214,197 @@ customElements.define("ui-icon", class extends HTMLElement {
 function anchor(button, panel, height) {
   const rect = button.getBoundingClientRect();
   const above = rect.bottom + height > innerHeight && rect.top > height;
-  Object.assign(panel.style, { minWidth: `${rect.width}px`, left: `${Math.min(rect.left, innerWidth - panel.offsetWidth - 8)}px`, top: above ? "auto" : `${rect.bottom + 4}px`, bottom: above ? `${innerHeight - rect.top + 4}px` : "auto" });
+  const width = Math.max(panel.offsetWidth, rect.width);
+  Object.assign(panel.style, { minWidth: `${rect.width}px`, left: `${Math.max(8, Math.min(rect.left, innerWidth - width - 8))}px`, top: above ? "auto" : `${rect.bottom + 4}px`, bottom: above ? `${innerHeight - rect.top + 4}px` : "auto" });
+}
+
+/* ---------- Popover 兼容层（Safari < 17 降级） ---------- */
+const supportsPopover = typeof HTMLElement.prototype.showPopover === "function";
+const popoverMeta = new WeakMap();
+const openPopovers = [];
+
+function isPopoverOpen(el) {
+  if (!el) return false;
+  return supportsPopover ? el.matches(":popover-open") : el.hasAttribute("data-popover-open");
+}
+
+function getPopoverType(el) {
+  const attr = el?.getAttribute("popover");
+  if (attr === null || attr === undefined) return null;
+  return attr.toLowerCase() === "manual" ? "manual" : "auto";
+}
+
+function dispatchPopoverEvent(el, type, oldState, newState) {
+  const event = new Event(type, { cancelable: type === "beforetoggle" });
+  event.oldState = oldState;
+  event.newState = newState;
+  return el.dispatchEvent(event);
+}
+
+function hideFallbackPopover(el) {
+  if (!el || !el.hasAttribute("data-popover-open")) return false;
+  dispatchPopoverEvent(el, "beforetoggle", "open", "closed");
+  el.removeAttribute("data-popover-open");
+  const index = openPopovers.indexOf(el);
+  if (index !== -1) openPopovers.splice(index, 1);
+  const meta = popoverMeta.get(el);
+  if (meta?.hostDialog && meta.onDialogClose) {
+    meta.hostDialog.removeEventListener("close", meta.onDialogClose);
+    meta.hostDialog = null;
+    meta.onDialogClose = null;
+  }
+  if (meta?.homeParent) {
+    const parent = meta.homeParent;
+    const ref = meta.homeNextSibling;
+    meta.homeParent = null;
+    meta.homeNextSibling = null;
+    if (el.parentNode !== parent) {
+      if (parent.isConnected || meta.owner === parent) {
+        parent.insertBefore(el, ref?.parentNode === parent ? ref : null);
+      } else {
+        el.remove();
+      }
+    }
+  }
+  dispatchPopoverEvent(el, "toggle", "open", "closed");
+  return false;
+}
+
+function showFallbackPopover(el) {
+  if (!el) return false;
+  if (el.hasAttribute("data-popover-open")) return true;
+  if (getPopoverType(el) === "auto") {
+    for (const other of [...openPopovers]) {
+      if (other !== el && getPopoverType(other) === "auto" && !other.contains(el)) {
+        hideFallbackPopover(other);
+      }
+    }
+  }
+  if (!dispatchPopoverEvent(el, "beforetoggle", "closed", "open")) return false;
+  let meta = popoverMeta.get(el);
+  if (!meta) {
+    meta = {};
+    popoverMeta.set(el, meta);
+  }
+  const trigger = meta.trigger;
+  const hostDialog = trigger?.closest("dialog[open]") || el.closest("dialog[open]") || null;
+  const targetHost = hostDialog || document.body;
+  if (el.parentNode !== targetHost) {
+    if (!meta.homeParent) {
+      meta.homeParent = meta.owner || el.parentNode;
+      meta.homeNextSibling = el.nextSibling;
+    }
+    targetHost.appendChild(el);
+  }
+  if (hostDialog) {
+    if (meta.hostDialog && meta.onDialogClose) meta.hostDialog.removeEventListener("close", meta.onDialogClose);
+    meta.hostDialog = hostDialog;
+    meta.onDialogClose = () => hideFallbackPopover(el);
+    hostDialog.addEventListener("close", meta.onDialogClose);
+  }
+  el.setAttribute("data-popover-open", "");
+  if (!openPopovers.includes(el)) openPopovers.push(el);
+  dispatchPopoverEvent(el, "toggle", "closed", "open");
+  return true;
+}
+
+function toggleFallbackPopover(el, force) {
+  const open = isPopoverOpen(el);
+  if (force === undefined) return open ? hideFallbackPopover(el) : showFallbackPopover(el);
+  if (force) return open ? true : showFallbackPopover(el);
+  return open ? hideFallbackPopover(el) : false;
+}
+
+function bindPopover(panel, trigger, owner, anchorHeight = 320) {
+  panel.setAttribute("popover", "auto");
+  if (!supportsPopover) popoverMeta.set(panel, { trigger, owner, anchorHeight });
+}
+
+function cleanupPopover(panel) {
+  if (supportsPopover || !panel) return;
+  hideFallbackPopover(panel);
+  const meta = popoverMeta.get(panel);
+  if (meta?.owner && panel.parentNode !== meta.owner) {
+    meta.owner.appendChild(panel);
+  } else if (!meta?.owner && panel.parentNode) {
+    panel.remove();
+  }
+}
+
+if (!supportsPopover) {
+  document.documentElement.classList.add("no-popover");
+  Object.defineProperties(HTMLElement.prototype, {
+    showPopover: { configurable: true, writable: true, value() { showFallbackPopover(this); } },
+    hidePopover: { configurable: true, writable: true, value() { hideFallbackPopover(this); } },
+    togglePopover: { configurable: true, writable: true, value(force) { return toggleFallbackPopover(this, force); } },
+  });
+
+  const handleOutsideInteraction = (event) => {
+    if (!openPopovers.length) return;
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    for (const panel of [...openPopovers]) {
+      if (getPopoverType(panel) !== "auto") continue;
+      const meta = popoverMeta.get(panel);
+      const inPanel = path.includes(panel) || (event.target instanceof Node && panel.contains(event.target));
+      const inTrigger = meta?.trigger && (path.includes(meta.trigger) || (event.target instanceof Node && meta.trigger.contains(event.target)));
+      if (!inPanel && !inTrigger) hideFallbackPopover(panel);
+    }
+  };
+  document.addEventListener("pointerdown", handleOutsideInteraction, true);
+  document.addEventListener("click", handleOutsideInteraction, true);
+
+  let recentEscapeDialog = null;
+  let recentEscapeTimer = 0;
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !openPopovers.length) return;
+    for (let i = openPopovers.length - 1; i >= 0; i--) {
+      const panel = openPopovers[i];
+      if (getPopoverType(panel) !== "auto") continue;
+      const meta = popoverMeta.get(panel);
+      const dialog = meta?.hostDialog || panel.closest("dialog[open]");
+      event.preventDefault();
+      event.stopPropagation();
+      if (dialog) {
+        recentEscapeDialog = dialog;
+        clearTimeout(recentEscapeTimer);
+        recentEscapeTimer = setTimeout(() => { recentEscapeDialog = null; }, 0);
+      }
+      hideFallbackPopover(panel);
+      if (meta?.trigger?.isConnected) meta.trigger.focus({ preventScroll: true });
+      return;
+    }
+  }, true);
+
+  document.addEventListener("cancel", (event) => {
+    if (recentEscapeDialog && event.target === recentEscapeDialog) {
+      event.preventDefault();
+      recentEscapeDialog = null;
+    }
+  }, true);
+
+  const repositionOrClosePopovers = (event) => {
+    if (!openPopovers.length) return;
+    const scrollTarget = event?.type === "scroll" ? event.target : null;
+    for (const panel of [...openPopovers]) {
+      if (scrollTarget && (scrollTarget === panel || (scrollTarget instanceof Node && panel.contains(scrollTarget)))) continue;
+      const meta = popoverMeta.get(panel);
+      const trigger = meta?.trigger;
+      if (!trigger || !trigger.isConnected) {
+        hideFallbackPopover(panel);
+        continue;
+      }
+      const rect = trigger.getBoundingClientRect();
+      const box = trigger.closest(".modal-box");
+      const bounds = box ? box.getBoundingClientRect() : { top: 0, bottom: innerHeight, left: 0, right: innerWidth };
+      const visible = (rect.width > 0 || rect.height > 0)
+        && rect.bottom > bounds.top && rect.top < bounds.bottom
+        && rect.right > bounds.left && rect.left < bounds.right;
+      if (!visible) hideFallbackPopover(panel);
+      else anchor(trigger, panel, meta?.anchorHeight || 320);
+    }
+  };
+  document.addEventListener("scroll", repositionOrClosePopovers, true);
+  window.addEventListener("resize", repositionOrClosePopovers);
 }
 
 /** 模型标签：显示 GPT 图标与模型名称，点击复制。 */
@@ -243,11 +433,20 @@ customElements.define("ui-select", class extends HTMLElement {
     this.label.className = "truncate";
     this.button.append(this.label, Object.assign(document.createElement("ui-icon"), { className: "icon-sm text-subtle" }));
     this.button.lastChild.setAttribute("name", "chevron-down");
-    this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover", popover: "auto" });
+    this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover" });
+    bindPopover(this.panel, this.button, this, 320);
     this.append(this.button, this.panel);
     this.button.addEventListener("click", () => this.panel.togglePopover() && anchor(this.button, this.panel, 320));
-    new MutationObserver((records) => records.some((record) => !this.button.contains(record.target) && !this.panel.contains(record.target)) && this.render()).observe(this, { childList: true, subtree: true, characterData: true, attributeFilter: ["value"] });
+    new MutationObserver((records) => records.some((record) => {
+      if (this.button.contains(record.target) || this.panel.contains(record.target)) return false;
+      if (record.type === "childList" && [...record.addedNodes, ...record.removedNodes].every((node) => node === this.panel)) return false;
+      return true;
+    }) && this.render()).observe(this, { childList: true, subtree: true, characterData: true, attributeFilter: ["value"] });
     this.render();
+  }
+
+  disconnectedCallback() {
+    cleanupPopover(this.panel);
   }
 
   attributeChangedCallback() {
@@ -353,7 +552,8 @@ customElements.define("ui-date", class extends HTMLElement {
     if (this.button) return;
     this.range = this.getAttribute("mode") === "range";
     this.button = Object.assign(document.createElement("button"), { type: "button" });
-    this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover date-panel", popover: "auto" });
+    this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover date-panel" });
+    bindPopover(this.panel, this.button, this, 320);
     this.append(this.button, this.panel);
     this.button.addEventListener("click", (event) => event.target.closest("[data-clear]") ? this.pick(this.range ? [] : "") : this.panel.togglePopover() && anchor(this.button, this.panel, 320));
     this.panel.addEventListener("beforetoggle", (event) => {
@@ -383,6 +583,10 @@ customElements.define("ui-date", class extends HTMLElement {
       this.renderPanel();
     });
     this.render();
+  }
+
+  disconnectedCallback() {
+    cleanupPopover(this.panel);
   }
 
   get value() {
