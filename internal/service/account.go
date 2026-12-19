@@ -521,9 +521,7 @@ func (s *AccountService) refreshTokenForEmail(ctx context.Context, email string,
 		if detail == "" {
 			detail = string(body)
 		}
-		if len(detail) > 300 {
-			detail = detail[:300]
-		}
+		detail = truncateRunes(detail, 300)
 		errMsg := fmt.Sprintf("oauth_refresh_http_%d: %s", response.StatusCode, detail)
 		s.recordRefreshError(ctx, current.AccessToken, errMsg)
 		lowerDetail := strings.ToLower(detail)
@@ -719,6 +717,14 @@ func tokenID(token string) string {
 }
 
 func stringPointer(value string) *string { return &value }
+
+func truncateRunes(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit])
+}
 
 func (s *AccountService) recordRefreshError(ctx context.Context, token string, message string) {
 	_, _ = s.repo.UpdateAccount(ctx, tokenEmail(token), map[string]any{"last_error": message})

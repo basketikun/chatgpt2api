@@ -482,3 +482,108 @@ func TestAIServiceGenerateImagePersistsPrompt(t *testing.T) {
 		t.Fatalf("expected generated image prompt %q in gallery, got %#v", wantPrompt, items)
 	}
 }
+
+func TestImageServiceHandlesNullAndEmptyPromptAcrossSaveListSync(t *testing.T) {
+	ctx := context.Background()
+	var uploaded []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "MKCOL":
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodPut:
+			uploaded = append(uploaded, r.URL.Path)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "null_prompt.db")
+	repo, err := repository.Open("sqlite:///" + dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+
+	root := t.TempDir()
+	cfg := &config.Config{Image: config.ImageSettings{
+		Storage: config.ImageStorage{
+			Enabled:        false,
+			Mode:           "local",
+			WebDAVURL:      server.URL,
+			WebDAVRootPath: "images",
+		},
+	}}
+	svc := &ImageService{repo: repo, config: cfg, root: root}
+
+	// 1. Save with empty prompt succeeds
+	savedEmpty, err := svc.Save(ctx, makeValidPNG(t, 11, 22, 33), "http://localhost:8000", "")
+	if err != nil {
+		t.Fatalf("Save with empty prompt failed: %v", err)
+	}
+
+	// 2. Simulate an existing row with prompt IS NULL (as produced by nullable ALTER TABLE ADD COLUMN in SQLite/MySQL/PostgreSQL)
+	nullRel := "2026/12/19/null_prompt.png"
+	nullLocalPath := filepath.Join(root, filepath.FromSlash(nullRel))
+	if err := os.MkdirAll(filepath.Dir(nullLocalPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nullLocalPath, makeValidPNG(t, 44, 55, 66), 0644); err != nil {
+		t.Fatal(err)
+	}
+	rawDB, err := gorm.Open(sqlite.Open(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSQLDB, err := rawDB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawSQLDB.Close()
+	if err := rawDB.Exec(
+		`INSERT INTO files (path, kind, name, date, size, content_type, storage, local, web_dav, remote_url, prompt, created_at)
+		 VALUES (?, 'image', 'null_prompt.png', '2026-12-19', 64, 'image/png', 'local', 1, 0, '', NULL, '2026-12-19 12:00:00')`,
+		nullRel,
+	).Error; err != nil {
+		t.Fatalf("insert NULL prompt row failed: %v", err)
+	}
+
+	// 3. List & search work cleanly on both NULL and empty prompt rows
+	items, err := svc.List(ctx, "http://localhost:8000", "", "", "")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(items))
+	}
+	for _, item := range items {
+		if prompt, ok := item["prompt"].(string); !ok || prompt != "" {
+			t.Fatalf("expected empty string prompt, got %#v", item["prompt"])
+		}
+	}
+	matched, err := svc.List(ctx, "http://localhost:8000", "null_prompt", "", "")
+	if err != nil || len(matched) != 1 || matched[0]["rel"] != nullRel {
+		t.Fatalf("search by filename on NULL prompt row failed: matched=%#v err=%v", matched, err)
+	}
+
+	// 4. Sync with WebDAV works cleanly on both NULL and empty prompt rows
+	cfg.Image.Storage.Enabled = true
+	cfg.Image.Storage.Mode = "both"
+	summary, err := svc.Sync(ctx)
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if summary["uploaded"] != 2 || summary["failed"] != 0 || len(uploaded) != 2 {
+		t.Fatalf("unexpected sync summary=%#v uploaded=%#v", summary, uploaded)
+	}
+	for _, rel := range []string{savedEmpty.Rel, nullRel} {
+		rec, err := repo.File(ctx, rel)
+		if err != nil {
+			t.Fatalf("repo.File(%q) failed: %v", rel, err)
+		}
+		if !rec.WebDAV || rec.Prompt != "" {
+			t.Fatalf("unexpected synced record for %q: %+v", rel, rec)
+		}
+	}
+}

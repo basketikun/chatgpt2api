@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdhttp "net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -238,5 +239,155 @@ func TestWebUnknownAssistantTextFallsThroughToPolling(t *testing.T) {
 	res, err := ai.Images(ctx, ImageRequest{Count: 1, Model: "gpt-image-2.6", Prompt: "draw"}, call)
 	if err != nil || len(res) != 1 {
 		t.Fatalf("delayed image after conversational text should succeed via polling, got err=%v", err)
+	}
+}
+
+type route401Stub struct {
+	tls_client.HttpClient
+	mu            sync.Mutex
+	behaviorByTok map[string]string // "401" | "ok"
+}
+
+func (s *route401Stub) Do(req *http.Request) (*http.Response, error) {
+	tok := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+	s.mu.Lock()
+	mode := s.behaviorByTok[tok]
+	s.mu.Unlock()
+
+	pngB64 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	pngBytes, _ := base64.StdEncoding.DecodeString(pngB64)
+
+	switch req.URL.Path {
+	case "/backend-api/codex/responses":
+		if mode == "401" {
+			return &http.Response{StatusCode: 401, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"detail":"token expired"}`))}, nil
+		}
+		sse := fmt.Sprintf("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"image_generation_call\",\"result\":%q}}\n\ndata: [DONE]\n", pngB64)
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(sse))}, nil
+	case "/":
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("<html></html>"))}, nil
+	case "/backend-api/sentinel/chat-requirements/prepare", "/backend-api/f/conversation/prepare":
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	case "/backend-api/sentinel/chat-requirements/finalize":
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"token":"test-only"}`))}, nil
+	case "/backend-api/f/conversation":
+		if mode == "401" {
+			return &http.Response{StatusCode: 401, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"detail":"token expired"}`))}, nil
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("data: {\"conversation_id\":\"cid-ok\"}\n\ndata: [DONE]\n"))}, nil
+	case "/backend-api/conversations/cid-ok":
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"messages":[{"author":{"role":"tool"},"content":{"parts":[{"content_type":"image_asset_pointer","metadata":{"generation":true},"asset_pointer":"file-service://mock-file"}]}}]}`))}, nil
+	case "/backend-api/files/download/mock-file":
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"download_url":"https://unit.invalid/fixture"}`))}, nil
+	case "/fixture":
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(pngBytes)))}, nil
+	default:
+		return nil, fmt.Errorf("unexpected endpoint %s", req.URL.Path)
+	}
+}
+
+// 验证 P1-1：Codex 与 Web 两条生图线路遇到上游 401 且 OAuth 刷新遭遇瞬时网络/代理错误（authFailed=false）时，
+// 绝不删除账号或标异常（即使开启 AutoRemoveInvalid），且保留 retryable=true 允许换号重试成功。
+func TestGenerateImage401RefreshNetworkErrorPreservesHealthyAccount(t *testing.T) {
+	routes := []struct {
+		name     string
+		route    string
+		isCodex  bool
+		clientID string
+	}{
+		{name: "codex", route: "codex", isCodex: true, clientID: codexClientID},
+		{name: "web", route: "web", isCodex: false, clientID: "client-web"},
+	}
+
+	for _, rt := range routes {
+		for _, autoRemove := range []bool{true, false} {
+			subName := fmt.Sprintf("%s_autoRemove_%v", rt.name, autoRemove)
+			t.Run(subName, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "p1_1.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer repo.Close()
+
+				cfg := &config.Config{
+					DefaultModel:   "gpt-5.3",
+					ImageModelName: "gpt-image-2.6",
+					Account:        config.AccountSettings{AutoRemoveInvalid: autoRemove},
+					Image: config.ImageSettings{
+						CodexModel:             "gpt-5.3-codex",
+						CodexImageModel:        "gpt-image-1.5",
+						AccountConcurrency:     3,
+						AccountRetries:         2,
+						PollTimeoutSeconds:     2,
+						PollIntervalSeconds:    0.05,
+						PollInitialWaitSeconds: 0.01,
+					},
+				}
+				proxy := NewProxyService(cfg)
+				stub := &route401Stub{behaviorByTok: map[string]string{}}
+				proxy.tlsClient["|300"] = stub
+				proxy.tlsClient["|1200"] = stub
+				// OAuth 刷新模拟瞬时代理/网络超时（authFailed == false）
+				proxy.clients[""] = &stdhttp.Client{
+					Transport: oauthTransportFunc(func(r *stdhttp.Request) (*stdhttp.Response, error) {
+						return nil, errors.New("proxy dial timeout")
+					}),
+				}
+
+				email1 := "1-transient401@example.test"
+				email2 := "2-healthy@example.test"
+				tok1 := makeJWT(email1, "plus", rt.clientID, time.Now().Add(48*time.Hour))
+				tok2 := makeJWT(email2, "plus", rt.clientID, time.Now().Add(48*time.Hour))
+				stub.behaviorByTok[tok1] = "401"
+				stub.behaviorByTok[tok2] = "ok"
+
+				nowStr := time.Now().UTC().Format(time.RFC3339)
+				if _, _, err := repo.SaveAccounts(ctx, []repository.Account{
+					{AccessToken: tok1, RefreshToken: "rt-1", Email: &email1, Type: "plus", IsCodex: rt.isCodex, Status: "正常", CreatedAt: nowStr},
+					{AccessToken: tok2, RefreshToken: "rt-2", Email: &email2, Type: "plus", IsCodex: rt.isCodex, Status: "正常", CreatedAt: nowStr},
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				accounts := NewAccountService(repo, proxy)
+				images := NewImageService(repo, cfg)
+				images.root = t.TempDir()
+				logs := NewLogService(repo)
+				ai := NewAIService(accounts, nil, images, logs, proxy, cfg)
+
+				ident := Identity{ID: "u1", Routes: []string{rt.route}}
+				call := logs.NewCallLog(ident, "/v1/images/generations", "gpt-image-2.6", "gen", "draw", time.Now())
+
+				// 1. 直接验证单次 generateImage 返回 retryable=true 且不误删/不标异常账号1
+				_, acctID, _, retryable, genErr := ai.generateImage(ctx, ImageRequest{Count: 1, Model: "gpt-image-2.6", Prompt: "draw"}, call, 0, nil)
+				if genErr == nil || !retryable || acctID == 0 {
+					t.Fatalf("expected retryable error on transient 401 refresh failure: acctID=%d retryable=%v err=%v", acctID, retryable, genErr)
+				}
+				a1, err := repo.AccountByEmail(ctx, email1)
+				if err != nil {
+					t.Fatalf("account 1 must NOT be deleted on transient refresh error: %v", err)
+				}
+				if a1.Status != "正常" {
+					t.Fatalf("account 1 status = %q, want 正常", a1.Status)
+				}
+
+				// 2. 验证完整 Images 流程自动换号到账号2并成功出图，且账号1仍保持健康
+				call2 := logs.NewCallLog(ident, "/v1/images/generations", "gpt-image-2.6", "gen", "draw", time.Now())
+				res, err := ai.Images(ctx, ImageRequest{Count: 1, Model: "gpt-image-2.6", Prompt: "draw"}, call2)
+				if err != nil || len(res) != 1 {
+					t.Fatalf("expected failover to account 2 to succeed, got res=%d err=%v", len(res), err)
+				}
+				a1After, err := repo.AccountByEmail(ctx, email1)
+				if err != nil {
+					t.Fatalf("account 1 must still exist after failover: %v", err)
+				}
+				if a1After.Status != "正常" {
+					t.Fatalf("account 1 status after failover = %q, want 正常", a1After.Status)
+				}
+			})
+		}
 	}
 }

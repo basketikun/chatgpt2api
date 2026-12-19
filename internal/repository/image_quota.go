@@ -501,12 +501,9 @@ func pickBackoff(steps []time.Duration, streak int, fallback time.Duration) time
 
 func truncateReason(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= 240 {
+	runes := []rune(s)
+	if len(runes) <= 240 {
 		return s
 	}
-	runes := []rune(s)
-	if len(runes) > 120 {
-		return string(runes[:120])
-	}
-	return s[:240]
+	return string(runes[:240])
 }

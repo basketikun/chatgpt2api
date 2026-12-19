@@ -310,6 +310,11 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 				imageErr := newImageError(err)
 				imageErr.AccountEmail = email
 				return ImageResult{}, lease.AccountID, true, true, imageErr
+			} else {
+				// 刷新遇瞬时网络/代理错误或未确认令牌失效，绝不标异常或删号，保留可换号重试。
+				imageErr := newImageError(err)
+				imageErr.AccountEmail = email
+				return ImageResult{}, lease.AccountID, false, true, imageErr
 			}
 		}
 		if err != nil {
@@ -380,6 +385,11 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 				imageErr := newImageError(err)
 				imageErr.AccountEmail = email
 				return ImageResult{}, lease.AccountID, true, true, imageErr
+			} else {
+				// 刷新遇瞬时网络/代理错误或未确认令牌失效，绝不标异常或删号，保留可换号重试。
+				imageErr := newImageError(err)
+				imageErr.AccountEmail = email
+				return ImageResult{}, lease.AccountID, false, conversationID == "", imageErr
 			}
 		}
 		if err != nil {

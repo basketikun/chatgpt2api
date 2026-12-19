@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/repository"
@@ -204,5 +205,94 @@ func TestConcurrentOAuthRefreshSerializedAndNoFalseAbnormal(t *testing.T) {
 	stillOK, _ := repo.AccountByEmail(ctx, email)
 	if stillOK.Status != "正常" {
 		t.Fatalf("network timeout must not mark account abnormal: %+v", stillOK)
+	}
+}
+
+func TestOAuthRefreshErrorTruncationPreservesValidUTF8(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "oauth_utf8.db")
+	repo, err := repository.Open("sqlite:///" + db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+
+	cfg := &config.Config{Image: config.ImageSettings{AccountConcurrency: 2}}
+	proxy := NewProxyService(cfg)
+	email := "utf8-oauth@example.test"
+	tok := makeJWT(email, "plus", "app_client", time.Now().Add(time.Hour))
+	if _, _, err := repo.SaveAccounts(ctx, []repository.Account{{
+		AccessToken:  tok,
+		RefreshToken: "rt-utf8",
+		Email:        &email,
+		Type:         "plus",
+		Status:       "正常",
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	acct, err := repo.AccountByEmail(ctx, email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewAccountService(repo, proxy)
+
+	cases := []struct {
+		name           string
+		desc           string
+		wantDetailRune int
+	}{
+		{
+			name:           "long chinese error_description truncated to 300 runes",
+			desc:           "a" + strings.Repeat("刷新令牌失败说明", 60),
+			wantDetailRune: 300,
+		},
+		{
+			name:           "mixed ascii and chinese over 300 bytes under 300 runes",
+			desc:           "x" + strings.Repeat("错", 110),
+			wantDetailRune: 111,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, _ := json.Marshal(map[string]any{"error_description": tc.desc})
+			proxy.clients[""] = &stdhttp.Client{
+				Transport: oauthTransportFunc(func(r *stdhttp.Request) (*stdhttp.Response, error) {
+					return &stdhttp.Response{
+						StatusCode: stdhttp.StatusBadRequest,
+						Header:     stdhttp.Header{},
+						Body:       io.NopCloser(strings.NewReader(string(payload))),
+					}, nil
+				}),
+			}
+			_, authFailed, refreshErr := s.RefreshTokenAfter401(ctx, repository.ImageLease{
+				AccountID:   acct.ID,
+				Email:       email,
+				AccessToken: tok,
+			})
+			if refreshErr == nil || !authFailed {
+				t.Fatalf("expected definitive auth error, got authFailed=%v err=%v", authFailed, refreshErr)
+			}
+			errText := refreshErr.Error()
+			if !utf8.ValidString(errText) {
+				t.Fatalf("refresh error is invalid UTF-8: %q", errText)
+			}
+			const prefix = "oauth_refresh_http_400: "
+			if !strings.HasPrefix(errText, prefix) {
+				t.Fatalf("unexpected error prefix: %q", errText)
+			}
+			detail := strings.TrimPrefix(errText, prefix)
+			if n := utf8.RuneCountInString(detail); n != tc.wantDetailRune {
+				t.Fatalf("detail rune count = %d, want %d", n, tc.wantDetailRune)
+			}
+			saved, err := repo.AccountByEmail(ctx, email)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.LastError == nil || !utf8.ValidString(*saved.LastError) || *saved.LastError != errText {
+				t.Fatalf("persisted LastError invalid or mismatch: %#v", saved.LastError)
+			}
+		})
 	}
 }

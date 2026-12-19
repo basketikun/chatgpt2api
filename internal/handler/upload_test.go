@@ -371,3 +371,71 @@ func TestLocalGeneratedImageResolution(t *testing.T) {
 		t.Fatal("resolved generated image bytes mismatch")
 	}
 }
+
+func TestLocalImageResolutionWithBaseURLSubpath(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	repo, err := repository.Open("sqlite:///" + filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+
+	cfg := &config.Config{
+		BaseURL: "https://studio.example.com/chatgpt/",
+		Image:   config.ImageSettings{RetentionDays: 30, Storage: config.ImageStorage{Mode: "local"}},
+	}
+	uploads := service.NewUploadServiceWithRoot(cfg, filepath.Join(dir, "uploads"))
+	images := service.NewImageService(repo, cfg)
+	pngBytes := testPNGBytes(t)
+
+	uploaded, err := uploads.Save("owner-a", pngBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := images.Save(context.Background(), pngBytes, cfg.BaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := newLocalImageResolver(uploads, images, cfg)
+	newCtx := func(ownerID string) *gin.Context {
+		req := httptest.NewRequest(http.MethodPost, "/api/tasks/image-edit", nil)
+		req.Host = "localhost:3000"
+		c := testContext(req)
+		if ownerID != "" {
+			c.Set("identity", service.Identity{ID: ownerID, Role: "user"})
+		}
+		return c
+	}
+
+	// Absolute and relative URLs with /chatgpt prefix as well as root paths should all resolve locally
+	validURLs := []string{
+		"https://studio.example.com/chatgpt" + uploaded.URL,
+		"/chatgpt" + uploaded.URL,
+		uploaded.URL,
+		"https://studio.example.com" + uploaded.URL,
+		"https://studio.example.com/chatgpt/images/" + stored.Rel,
+		"/chatgpt/images/" + stored.Rel,
+		"/images/" + stored.Rel,
+		"https://studio.example.com/images/" + stored.Rel,
+	}
+	for _, target := range validURLs {
+		img, handled, err := resolver.resolve(newCtx("owner-a"), imageReference{Value: target})
+		if !handled || err != nil || !bytes.Equal(img.Data, pngBytes) {
+			t.Fatalf("resolve(%q) failed: handled=%v err=%v len=%d", target, handled, err, len(img.Data))
+		}
+	}
+
+	// Sibling prefix must not be falsely stripped
+	if _, handled, err := resolver.resolve(newCtx("owner-a"), imageReference{Value: "/chatgpt-other" + uploaded.URL}); !handled || err == nil {
+		t.Fatalf("expected sibling prefix relative path to fail, handled=%v err=%v", handled, err)
+	}
+
+	// Cross-user access on prefixed upload URL must still be rejected
+	if _, handled, err := resolver.resolve(newCtx("owner-b"), imageReference{Value: "https://studio.example.com/chatgpt" + uploaded.URL}); !handled || err == nil {
+		t.Fatalf("expected cross-user prefixed upload URL to fail, handled=%v err=%v", handled, err)
+	}
+}

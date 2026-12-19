@@ -835,6 +835,21 @@ func (r *localImageResolver) sameHost(c *gin.Context, host string) bool {
 	return false
 }
 
+func (r *localImageResolver) basePathPrefix() string {
+	if r == nil || r.config == nil || strings.TrimSpace(r.config.BaseURL) == "" {
+		return ""
+	}
+	parsed, err := url.Parse(strings.TrimSpace(r.config.BaseURL))
+	if err != nil {
+		return ""
+	}
+	prefix := strings.TrimRight(parsed.Path, "/")
+	if prefix == "" || !strings.HasPrefix(prefix, "/") {
+		return ""
+	}
+	return prefix
+}
+
 func (r *localImageResolver) resolve(c *gin.Context, reference imageReference) (decodedImage, bool, error) {
 	value := strings.TrimSpace(reference.Value)
 	var imagePath string
@@ -853,6 +868,9 @@ func (r *localImageResolver) resolve(c *gin.Context, reference imageReference) (
 		imagePath = parsed.Path
 	} else {
 		return decodedImage{}, false, nil
+	}
+	if prefix := r.basePathPrefix(); prefix != "" && strings.HasPrefix(imagePath, prefix+"/") {
+		imagePath = strings.TrimPrefix(imagePath, prefix)
 	}
 
 	if strings.HasPrefix(imagePath, "/api/uploads/") {

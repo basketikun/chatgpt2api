@@ -3,10 +3,12 @@ package repository
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func openTestRepo(t *testing.T) *Repository {
@@ -327,5 +329,40 @@ func TestLegacyAPIKeyPlanColumnStoresLongPlans(t *testing.T) {
 	}
 	if got.Plan != longPlan {
 		t.Fatalf("got plan = %q, want %q", got.Plan, longPlan)
+	}
+}
+
+func TestTruncateReasonPreservesValidUTF8(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		wantRunes int
+	}{
+		{
+			name:      "long pure chinese truncated to 240 runes",
+			input:     strings.Repeat("额", 300),
+			wantRunes: 240,
+		},
+		{
+			name:      "mixed ascii and chinese over 240 bytes but under 120 runes",
+			input:     "a" + strings.Repeat("限", 100),
+			wantRunes: 101,
+		},
+		{
+			name:      "mixed ascii chinese and emoji over 240 runes",
+			input:     "ab" + strings.Repeat("图🚀限", 100),
+			wantRunes: 240,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateReason(tc.input)
+			if !utf8.ValidString(got) {
+				t.Fatalf("truncateReason produced invalid UTF-8: %q", got)
+			}
+			if n := utf8.RuneCountInString(got); n != tc.wantRunes {
+				t.Fatalf("rune count = %d, want %d", n, tc.wantRunes)
+			}
+		})
 	}
 }
