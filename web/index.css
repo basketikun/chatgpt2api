@@ -955,6 +955,7 @@ ui-select > button:disabled, ui-date > button:disabled {
   position: fixed;
   inset: auto;
   margin: 0;
+  max-width: calc(100vw - var(--space-4));
   max-height: 320px;
   overflow-y: auto;
   padding: var(--space-1);
@@ -1007,12 +1008,48 @@ html.no-popover [popover][data-popover-open] {
   font-weight: var(--weight-medium);
 }
 
+.dropdown-option > ui-icon {
+  flex: none;
+}
+
+.dropdown-option-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dropdown-option-meta {
+  margin-left: auto;
+  flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
 .dropdown-check {
   visibility: hidden;
 }
 
 .dropdown-option[aria-selected="true"] .dropdown-check {
   visibility: visible;
+}
+
+.plan-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  max-width: 240px;
+}
+
+.plan-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ---------- 分页 ---------- */

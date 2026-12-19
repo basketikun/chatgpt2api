@@ -1136,7 +1136,13 @@
                 <tr>
                   <td class="text-strong" x-text="item.name || '—'"></td>
                   <td><span class="mono copyable" title="点击复制" x-text="item.key" @click="$copy(item.key)"></span></td>
-                  <td x-text="item.plan.map((value) => ({ free: 'Free', plus: 'Plus', team: 'Team', pro: 'Pro' })[value]).join('、')"></td>
+                  <td>
+                    <div class="plan-badges">
+                      <template x-for="plan in item.plan" :key="plan">
+                        <span class="badge badge-sm badge-soft plan-badge" :title="plan" x-text="planLabel(plan)"></span>
+                      </template>
+                    </div>
+                  </td>
                   <td x-text="item.route.map((value) => ({ web: 'Web', codex: 'Codex' })[value]).join('、')"></td>
                   <td><input type="checkbox" class="toggle toggle-sm" :checked="item.enabled" :aria-label="item.enabled ? '禁用' : '启用'" @change="toggle(item, $event.target.checked)"></td>
                   <td class="num text-muted nowrap" x-text="$time(item.created_at)"></td>
@@ -1169,7 +1175,11 @@
           </div>
           <div class="field">
             <span class="field-label">订阅等级</span>
-            <ui-select class="block" multiple aria-label="订阅等级" x-model="form.plan"><option value="free">Free</option><option value="plus">Plus</option><option value="team">Team</option><option value="pro">Pro</option></ui-select>
+            <ui-select class="block" multiple aria-label="订阅等级" x-model="form.plan">
+              <template x-for="plan in planOptions" :key="plan">
+                <option :value="plan" :data-meta="planMeta(plan)" :title="plan" x-text="planLabel(plan)"></option>
+              </template>
+            </ui-select>
           </div>
           <div class="field">
             <span class="field-label">线路</span>
@@ -1177,7 +1187,7 @@
           </div>
           <div class="modal-action">
             <button type="button" class="btn btn-sm" @click="form.open = false">取消</button>
-            <button type="submit" class="btn btn-sm btn-primary" :disabled="!form.key || form.saving"><span class="loading loading-spinner loading-xs" x-show="form.saving"></span>保存</button>
+            <button type="submit" class="btn btn-sm btn-primary" :disabled="!form.key || !form.plan.length || !form.route.length || form.saving"><span class="loading loading-spinner loading-xs" x-show="form.saving"></span>保存</button>
           </div>
         </form>
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>

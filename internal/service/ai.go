@@ -267,7 +267,16 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	needUpload := len(request.Images) > 0
 	lease, err := s.accounts.AcquireImageLease(ctx, callLog.identity.Routes, callLog.identity.Plans, needUpload, excludedIDs)
 	if err != nil {
-		return ImageResult{}, 0, false, false, newImageError(err)
+		imageErr := newImageError(err)
+		if imageErr.Code == "no_authorized_image_account" {
+			callLog.Add("无符合该密钥授权套餐/线路的可用账号", map[string]any{
+				"position": index,
+				"plans":    callLog.identity.Plans,
+				"routes":   callLog.identity.Routes,
+				"error":    imageErr.Error(),
+			})
+		}
+		return ImageResult{}, 0, false, false, imageErr
 	}
 	outcome := repository.ImageOutcome{Kind: repository.ImageOutcomeFail}
 	defer func() {

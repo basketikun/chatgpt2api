@@ -271,3 +271,61 @@ func TestEarliestImageRecoveryAndLegacyMigration(t *testing.T) {
 		t.Fatalf("disabled account must not be modified: %+v", a3)
 	}
 }
+
+func TestLegacyAPIKeyPlanColumnStoresLongPlans(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_keys.db")
+	repo, err := Open("sqlite:///" + dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟老库 schema（plan varchar(32)）后再重新 Open 迁移并写入 >32 字符的 5+ 项套餐
+	if err := repo.db.Exec("DROP TABLE api_keys").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.db.Exec(`CREATE TABLE api_keys (
+		id varchar(32) PRIMARY KEY,
+		name varchar(255) NOT NULL,
+		role varchar(16) NOT NULL,
+		key varchar(255) NOT NULL,
+		plan varchar(32) NOT NULL DEFAULT 'free',
+		route varchar(32) NOT NULL DEFAULT 'web',
+		enabled numeric NOT NULL,
+		created_at datetime NOT NULL,
+		last_used_at datetime
+	)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	_ = repo.Close()
+
+	reopened, err := Open("sqlite:///" + dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	ctx := context.Background()
+	longPlan := "free,plus,team,pro,self_serve_business_prolite,edu"
+	if len(longPlan) <= 32 {
+		t.Fatalf("expected long plan > 32 chars, got %d", len(longPlan))
+	}
+	item := APIKey{
+		ID:        "key1",
+		Name:      "Long Plan Key",
+		Role:      "user",
+		Key:       "sk-long-plan",
+		Plan:      longPlan,
+		Route:     "web,codex",
+		Enabled:   true,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := reopened.SaveAPIKey(ctx, item); err != nil {
+		t.Fatalf("SaveAPIKey failed: %v", err)
+	}
+	got, err := reopened.APIKeyByID(ctx, "key1")
+	if err != nil {
+		t.Fatalf("APIKeyByID failed: %v", err)
+	}
+	if got.Plan != longPlan {
+		t.Fatalf("got plan = %q, want %q", got.Plan, longPlan)
+	}
+}

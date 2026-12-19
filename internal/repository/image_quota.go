@@ -53,6 +53,11 @@ func (f ImageSelectFilter) codexRoute() bool {
 	return len(f.Routes) == 0 || slices.Contains(f.Routes, "codex")
 }
 
+// HasRestriction 判断筛选条件是否对套餐或线路施加了限制（非无限制全池访问）。
+func (f ImageSelectFilter) HasRestriction() bool {
+	return len(f.Plans) > 0 || !f.webRoute()
+}
+
 func (f ImageSelectFilter) accountUsesUpload(isCodex bool) bool {
 	return f.NeedUpload && !(isCodex && f.codexRoute())
 }
@@ -211,6 +216,23 @@ func (r *Repository) ImageAccountAvailable(ctx context.Context, filter ImageSele
 	filter = filter.normalized()
 	var count int64
 	if err := eligibleImageAccounts(r.db.WithContext(ctx).Model(&Account{}), filter).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// HasAuthorizedImageAccount 判断号池中是否存在至少一个满足指定线路与套餐条件的正常账号
+//（不考虑冷却、日上限与单次已排除列表），用于区分「无匹配授权账号」与「匹配账号均在冷却/达日上限」。
+func (r *Repository) HasAuthorizedImageAccount(ctx context.Context, filter ImageSelectFilter) (bool, error) {
+	q := r.db.WithContext(ctx).Model(&Account{}).Where("status = ?", "正常")
+	if !filter.webRoute() {
+		q = q.Where("is_codex = ?", true)
+	}
+	if len(filter.Plans) > 0 {
+		q = q.Where("type IN ?", filter.Plans)
+	}
+	var count int64
+	if err := q.Count(&count).Error; err != nil {
 		return false, err
 	}
 	return count > 0, nil

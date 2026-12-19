@@ -308,14 +308,29 @@ func (s *AccountService) AcquireImageLease(ctx context.Context, routes []string,
 			return repository.ImageLease{}, err
 		}
 		if !available {
-			retryAfter, _ := s.repo.EarliestImageRecovery(ctx, repository.ImageSelectFilter{
+			authFilter := repository.ImageSelectFilter{
 				Routes:     routes,
 				Plans:      plans,
 				NeedUpload: needUpload,
 				DailyLimit: dailyLimit,
 				NowUnix:    now.Unix(),
 				Today:      repository.ShanghaiDay(now),
-			})
+			}
+			if authFilter.HasRestriction() {
+				hasAuthorized, err := s.repo.HasAuthorizedImageAccount(ctx, authFilter)
+				if err != nil {
+					return repository.ImageLease{}, err
+				}
+				if !hasAuthorized {
+					return repository.ImageLease{}, &ImageError{
+						Err:    errors.New("no available image account for authorized plans/routes"),
+						Status: http.StatusForbidden,
+						Type:   "permission_error",
+						Code:   "no_authorized_image_account",
+					}
+				}
+			}
+			retryAfter, _ := s.repo.EarliestImageRecovery(ctx, authFilter)
 			msg := "no available image quota"
 			if retryAfter > 0 {
 				msg = fmt.Sprintf("no available image quota (earliest account recovers in %ds)", retryAfter)
@@ -860,10 +875,11 @@ func applyTokenClaims(item *repository.Account) error {
 		return errors.New("access_token 缺少账号声明")
 	}
 	plan, _ := auth["chatgpt_plan_type"].(string)
+	plan = strings.ToLower(strings.TrimSpace(plan))
 	if plan == "" {
 		plan = "free"
 	}
-	item.Type = strings.ToLower(plan)
+	item.Type = plan
 	if auth != nil {
 		if value, ok := auth["chatgpt_user_id"].(string); ok {
 			item.UserID = &value

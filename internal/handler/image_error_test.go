@@ -75,3 +75,34 @@ func TestWriteImageErrorRetryAfterAndQuotaMessage(t *testing.T) {
 		t.Fatalf("unexpected body: %+v", body.Error)
 	}
 }
+
+func TestWriteImageErrorNoAuthorizedAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	writeImageError(context, &service.ImageError{
+		Err:    errors.New("no available image account for authorized plans/routes"),
+		Status: http.StatusForbidden,
+		Type:   "permission_error",
+		Code:   "no_authorized_image_account",
+	})
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", recorder.Code)
+	}
+	if got := recorder.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("Retry-After = %q, want empty", got)
+	}
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Error.Code != "no_authorized_image_account" || body.Error.Type != "permission_error" || body.Error.Message != "no available image account for authorized plans/routes" {
+		t.Fatalf("unexpected body: %+v", body.Error)
+	}
+}

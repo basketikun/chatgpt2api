@@ -459,12 +459,24 @@ customElements.define("ui-select", class extends HTMLElement {
     this.panel = Object.assign(document.createElement("div"), { className: "dropdown-popover" });
     bindPopover(this.panel, this.button, this, 320);
     this.append(this.button, this.panel);
-    this.button.addEventListener("click", () => this.panel.togglePopover() && anchor(this.button, this.panel, 320));
+    let wasOpenOnPointerDown = false;
+    this.button.addEventListener("pointerdown", () => {
+      wasOpenOnPointerDown = isPopoverOpen(this.panel);
+    });
+    this.button.addEventListener("click", () => {
+      const skipReopen = wasOpenOnPointerDown;
+      wasOpenOnPointerDown = false;
+      if (skipReopen) {
+        if (isPopoverOpen(this.panel)) this.panel.hidePopover();
+        return;
+      }
+      if (this.panel.togglePopover()) anchor(this.button, this.panel, 320);
+    });
     new MutationObserver((records) => records.some((record) => {
       if (this.button.contains(record.target) || this.panel.contains(record.target)) return false;
       if (record.type === "childList" && [...record.addedNodes, ...record.removedNodes].every((node) => node === this.panel)) return false;
       return true;
-    }) && this.render()).observe(this, { childList: true, subtree: true, characterData: true, attributeFilter: ["value"] });
+    }) && this.render()).observe(this, { childList: true, subtree: true, characterData: true, attributeFilter: ["value", "title", "data-meta"] });
     this.render();
   }
 
@@ -500,17 +512,24 @@ customElements.define("ui-select", class extends HTMLElement {
     const values = Array.isArray(this.#value) ? this.#value : [];
     const selected = (option) => multiple ? values.includes(option.value) : option.value === String(this.#value);
     const current = this.options.find(selected);
-    this.label.textContent = multiple ? this.options.filter(selected).map((option) => option.textContent).join(" · ") || this.getAttribute("placeholder") : current ? current.textContent : this.getAttribute("placeholder");
+    const summary = multiple ? this.options.filter(selected).map((option) => option.textContent).join(" · ") : current ? current.textContent : "";
+    this.label.textContent = summary || this.getAttribute("placeholder") || "";
+    this.button.title = summary || "";
     if (current && this.hasAttribute("icon")) this.label.prepend(this.icon());
     this.label.classList.toggle("text-subtle", !current);
     this.button.disabled = this.hasAttribute("disabled");
     this.panel.replaceChildren(...this.options.map((option) => {
-      const item = Object.assign(document.createElement("button"), { type: "button", className: "dropdown-option", textContent: option.textContent });
-      if (this.hasAttribute("icon")) item.prepend(this.icon());
+      const item = Object.assign(document.createElement("button"), { type: "button", className: "dropdown-option" });
+      if (option.title) item.title = option.title;
+      if (this.hasAttribute("icon")) item.append(this.icon());
       if (multiple) {
         const check = Object.assign(document.createElement("ui-icon"), { className: "icon-sm dropdown-check" });
         check.setAttribute("name", "check");
-        item.prepend(check);
+        item.append(check);
+      }
+      item.append(Object.assign(document.createElement("span"), { className: "dropdown-option-label", textContent: option.textContent }));
+      if (option.dataset.meta) {
+        item.append(Object.assign(document.createElement("span"), { className: "dropdown-option-meta", textContent: option.dataset.meta }));
       }
       item.setAttribute("aria-selected", selected(option));
       item.addEventListener("click", () => {
@@ -2559,26 +2578,90 @@ Alpine.data("accounts", () => {
 });
 
 /* ---------- 页面：keys ---------- */
+const DEFAULT_KEY_PLANS = ["free", "plus", "team", "pro", "self_serve_business_prolite"];
+const PLAN_LABELS = {
+  free: "Free",
+  plus: "Plus",
+  team: "Team",
+  pro: "Pro",
+  go: "Go",
+  edu: "Edu",
+  enterprise: "Enterprise",
+  self_serve_business_prolite: "Business Pro Lite",
+};
+
+function formatPlanLabel(value) {
+  const key = String(value ?? "").trim().toLowerCase();
+  if (!key) return "—";
+  if (PLAN_LABELS[key]) return PLAN_LABELS[key];
+  return key
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function formatPlanMeta(value) {
+  const key = String(value ?? "").trim().toLowerCase();
+  return key.includes("_") || key.includes("-") ? key : "";
+}
+
+function uniquePlans(list) {
+  const result = [];
+  const seen = new Set();
+  for (const raw of list) {
+    const value = String(raw ?? "").trim().toLowerCase();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    result.push(value);
+  }
+  return result;
+}
+
 Alpine.data("keys", () => ({
   items: [],
+  plans: [...DEFAULT_KEY_PLANS],
   loading: true,
   query: "",
   page: 1,
   size: 20,
-  form: { open: false, id: "", name: "", key: "", plan: "free", route: "web", error: "", saving: false },
+  form: { open: false, id: "", name: "", key: "", plan: ["free"], route: ["web"], error: "", saving: false },
 
   async init() {
     await this.load();
   },
 
+  applyResponse(data) {
+    this.items = Array.isArray(data?.items) ? data.items : [];
+    if (Array.isArray(data?.plans) && data.plans.length) {
+      this.plans = uniquePlans([...DEFAULT_KEY_PLANS, ...data.plans]);
+    }
+  },
+
   async load() {
     try {
-      this.items = (await api("/api/auth/users")).items;
+      this.applyResponse(await api("/api/auth/users"));
     } catch (error) {
       toast(error.message);
     } finally {
       this.loading = false;
     }
+  },
+
+  get planOptions() {
+    return uniquePlans([
+      ...DEFAULT_KEY_PLANS,
+      ...(this.plans ?? []),
+      ...(Array.isArray(this.form.plan) ? this.form.plan : []),
+    ]);
+  },
+
+  planLabel(value) {
+    return formatPlanLabel(value);
+  },
+
+  planMeta(value) {
+    return formatPlanMeta(value);
   },
 
   get filtered() {
@@ -2590,14 +2673,16 @@ Alpine.data("keys", () => ({
   },
 
   openForm(item) {
-    this.form = { open: true, id: item?.id ?? "", name: item?.name ?? "", key: item?.key ?? "", plan: item?.plan ?? ["free"], route: item?.route ?? ["web"], error: "", saving: false };
+    const plan = Array.isArray(item?.plan) && item.plan.length ? [...item.plan] : ["free"];
+    const route = Array.isArray(item?.route) && item.route.length ? [...item.route] : ["web"];
+    this.form = { open: true, id: item?.id ?? "", name: item?.name ?? "", key: item?.key ?? "", plan, route, error: "", saving: false };
   },
 
   async save() {
     this.form.saving = true;
     try {
       const body = { name: this.form.name, key: this.form.key, plan: this.form.plan, route: this.form.route };
-      this.items = (await api(this.form.id ? `/api/auth/users/${this.form.id}` : "/api/auth/users", { method: "POST", body })).items;
+      this.applyResponse(await api(this.form.id ? `/api/auth/users/${this.form.id}` : "/api/auth/users", { method: "POST", body }));
       this.form.open = false;
     } catch (error) {
       this.form.error = error.message;
@@ -2608,7 +2693,7 @@ Alpine.data("keys", () => ({
 
   async toggle(item, enabled) {
     try {
-      this.items = (await api(`/api/auth/users/${item.id}`, { method: "POST", body: { enabled } })).items;
+      this.applyResponse(await api(`/api/auth/users/${item.id}`, { method: "POST", body: { enabled } }));
     } catch (error) {
       toast(error.message);
       await this.load();
@@ -2618,7 +2703,7 @@ Alpine.data("keys", () => ({
   async remove(item) {
     if (!await confirmDialog({ title: "删除密钥", text: `删除「${item.name || item.key}」后，使用它的调用会立即失效。`, ok: "删除" })) return;
     try {
-      this.items = (await api(`/api/auth/users/${item.id}`, { method: "DELETE" })).items;
+      this.applyResponse(await api(`/api/auth/users/${item.id}`, { method: "DELETE" }));
     } catch (error) {
       toast(error.message);
     }

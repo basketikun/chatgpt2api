@@ -16,7 +16,7 @@ type Account struct {
 	Email                *string `gorm:"size:255;uniqueIndex"`
 	UserID               *string `gorm:"size:255"`
 	AccountID            string  `gorm:"size:255;not null"`
-	Type                 string  `gorm:"size:32;not null;default:free"`
+	Type                 string  `gorm:"size:64;not null;default:free"`
 	IsCodex              bool    `gorm:"not null;default:false"`
 	Status               string  `gorm:"size:32;not null;default:正常"`
 	Quota                int     `gorm:"not null;default:0"`
@@ -151,6 +151,12 @@ func (r *Repository) Accounts(ctx context.Context) ([]Account, error) {
 	var items []Account
 	err := r.db.WithContext(ctx).Order("id").Find(&items).Error
 	return items, err
+}
+
+func (r *Repository) AccountTypes(ctx context.Context) ([]string, error) {
+	var types []string
+	err := r.db.WithContext(ctx).Model(&Account{}).Distinct().Order("type").Pluck("type", &types).Error
+	return types, err
 }
 
 func (r *Repository) AccountTypeCounts(ctx context.Context) (map[string]int64, error) {

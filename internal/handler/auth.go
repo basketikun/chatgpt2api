@@ -1,13 +1,13 @@
 package handler
 
 import (
-	"time"
 	"errors"
-	"strings"
+	"net/http"
+	"time"
+
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"net/http"
 )
 
 type AuthHandler struct {
@@ -39,13 +39,18 @@ func (h *AuthHandler) login(c *gin.Context) {
 
 func (h *AuthHandler) list(c *gin.Context) {
 	items, err := h.service.List(c.Request.Context())
-	writeResult(c, gin.H{"items": toAPIKeyResponses(items)}, err)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	plans, err := h.service.AvailablePlans(c.Request.Context(), items)
+	writeResult(c, gin.H{"items": toAPIKeyResponses(items), "plans": plans}, err)
 }
 
 func (h *AuthHandler) create(c *gin.Context) {
 	var body CreateAPIKeyRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
-		writeError(c, http.StatusBadRequest, errors.New("请输入新的专用密钥"))
+		writeError(c, http.StatusBadRequest, errors.New("请求参数格式不正确"))
 		return
 	}
 	item, err := h.service.Create(c.Request.Context(), body.Name, body.Key, body.Plan, body.Route)
@@ -54,12 +59,21 @@ func (h *AuthHandler) create(c *gin.Context) {
 		return
 	}
 	items, err := h.service.List(c.Request.Context())
-	writeResult(c, gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(items)}, err)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	plans, err := h.service.AvailablePlans(c.Request.Context(), items)
+	writeResult(c, gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(items), "plans": plans}, err)
 }
 
 func (h *AuthHandler) update(c *gin.Context) {
 	var body UpdateAPIKeyRequest
-	if err := c.ShouldBindJSON(&body); err != nil || body.Name == nil && body.Enabled == nil && body.Key == nil && len(body.Plan) == 0 && len(body.Route) == 0 {
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数格式不正确"))
+		return
+	}
+	if body.Name == nil && body.Enabled == nil && body.Key == nil && body.Plan == nil && body.Route == nil {
 		writeError(c, http.StatusBadRequest, errors.New("还没有检测到改动，请修改后再保存"))
 		return
 	}
@@ -73,7 +87,12 @@ func (h *AuthHandler) update(c *gin.Context) {
 		return
 	}
 	items, err := h.service.List(c.Request.Context())
-	writeResult(c, gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(items)}, err)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	plans, err := h.service.AvailablePlans(c.Request.Context(), items)
+	writeResult(c, gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(items), "plans": plans}, err)
 }
 
 func (h *AuthHandler) delete(c *gin.Context) {
@@ -82,15 +101,21 @@ func (h *AuthHandler) delete(c *gin.Context) {
 		writeError(c, http.StatusNotFound, errors.New("这条用户密钥不存在，可能已经被删除"))
 		return
 	}
-	items, listErr := h.service.List(c.Request.Context())
-	if err == nil {
-		err = listErr
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
 	}
-	writeResult(c, gin.H{"items": toAPIKeyResponses(items)}, err)
+	items, err := h.service.List(c.Request.Context())
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	plans, err := h.service.AvailablePlans(c.Request.Context(), items)
+	writeResult(c, gin.H{"items": toAPIKeyResponses(items), "plans": plans}, err)
 }
 
 func toAPIKeyResponse(item repository.APIKey) APIKeyResponse {
-	return APIKeyResponse{ID: item.ID, Name: item.Name, Role: item.Role, Key: item.Key, Plan: strings.Split(item.Plan, ","), Route: strings.Split(item.Route, ","), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt}
+	return APIKeyResponse{ID: item.ID, Name: item.Name, Role: item.Role, Key: item.Key, Plan: service.SplitPlans(item.Plan), Route: service.SplitRoutes(item.Route), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt}
 }
 
 func toAPIKeyResponses(items []repository.APIKey) []APIKeyResponse {
@@ -113,15 +138,15 @@ type APIKeyResponse struct {
 	LastUsedAt *time.Time `json:"last_used_at"`
 }
 type CreateAPIKeyRequest struct {
-	Name  string `json:"name"`
-	Key   string `json:"key" binding:"required"`
-	Plan  []string `json:"plan" binding:"required,min=1,dive,oneof=free plus team pro"`
-	Route []string `json:"route" binding:"required,min=1,dive,oneof=web codex"`
+	Name  string   `json:"name"`
+	Key   string   `json:"key"`
+	Plan  []string `json:"plan"`
+	Route []string `json:"route"`
 }
 type UpdateAPIKeyRequest struct {
-	Name    *string `json:"name"`
-	Enabled *bool   `json:"enabled"`
-	Key     *string `json:"key"`
-	Plan    []string `json:"plan" binding:"omitempty,dive,oneof=free plus team pro"`
-	Route   []string `json:"route" binding:"omitempty,dive,oneof=web codex"`
+	Name    *string  `json:"name"`
+	Enabled *bool    `json:"enabled"`
+	Key     *string  `json:"key"`
+	Plan    []string `json:"plan"`
+	Route   []string `json:"route"`
 }

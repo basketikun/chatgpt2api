@@ -13,7 +13,7 @@ type APIKey struct {
 	Name       string    `gorm:"type:varchar(255);not null;uniqueIndex:api_key_role_name"`
 	Role       string    `gorm:"type:varchar(16);not null;uniqueIndex:api_key_role_name"`
 	Key        string    `gorm:"type:varchar(255);not null;uniqueIndex"`
-	Plan       string    `gorm:"type:varchar(32);not null;default:free"`
+	Plan       string    `gorm:"type:varchar(1024);not null;default:free"`
 	Route      string    `gorm:"type:varchar(32);not null;default:web"`
 	Enabled    bool      `gorm:"not null"`
 	CreatedAt  time.Time `gorm:"not null"`
