@@ -181,9 +181,11 @@ function confirmDialog({ title, text = "", ok = "确认", danger = true }) {
   return new Promise((resolve) => Object.assign(Alpine.store("confirm"), { open: true, title, text, ok, danger, resolve }));
 }
 
-/** 打开全屏图片查看器，images 为 { src, meta } 数组。 */
+/** 打开全屏图片查看器，images 为 { src, meta, prompt } 数组。 */
 function lightbox(images, index) {
-  Object.assign(Alpine.store("lightbox"), { images, index, zoom: false, open: true });
+  const store = Alpine.store("lightbox");
+  clearTimeout(store._copyTimer);
+  Object.assign(store, { images, index, zoom: false, copied: false, open: true });
 }
 
 /** 复制文本，并让触发元素短暂高亮作为反馈。 */
@@ -598,7 +600,7 @@ const recordIcons = { chat: "message-circle", image: "image", speech: "audio-lin
 Alpine.data("chat", () => {
   const retrying = new Set();
   const pendingPreviews = new Map();
-  let followed, recorder, selectionSeq = 0;
+  let followed, recorder, selectionSeq = 0, pendingOps = 0;
 
   return {
     modes: creationModes,
@@ -642,6 +644,7 @@ Alpine.data("chat", () => {
     previews: {},
     missingImages: {},
     loading: false,
+    busyMap: {},
     error: "",
     sideOpen: false,
     gone: false,
@@ -689,8 +692,38 @@ Alpine.data("chat", () => {
       return this.active ? this.active.messages : [];
     },
 
+    beginOp() {
+      pendingOps++;
+      this.loading = true;
+    },
+
+    endOp() {
+      pendingOps = Math.max(0, pendingOps - 1);
+      this.loading = pendingOps > 0;
+    },
+
+    markBusy(id, delta) {
+      if (id == null) return;
+      const next = (this.busyMap[id] || 0) + delta;
+      if (next > 0) {
+        this.busyMap = { ...this.busyMap, [id]: next };
+      } else {
+        const { [id]: _, ...rest } = this.busyMap;
+        this.busyMap = rest;
+      }
+    },
+
+    isBusy(id) {
+      return id != null && (Boolean(this.busyMap[id]) || this.polling.has(id));
+    },
+
+    get hasBusy() {
+      return this.loading || Object.keys(this.busyMap).length > 0 || this.polling.size > 0;
+    },
+
     get waiting() {
-      return this.loading && this.messages.at(-1)?.role === "user";
+      const busy = this.activeId != null ? this.isBusy(this.activeId) : this.loading;
+      return busy && this.messages.at(-1)?.role === "user";
     },
 
     get canSend() {
@@ -725,7 +758,7 @@ Alpine.data("chat", () => {
       const seq = ++selectionSeq;
       try {
         const conversation = await api(`/api/conversations/${id}`);
-        if (this.gone || seq !== selectionSeq) return;
+        if (this.gone || seq !== selectionSeq || !this.list.some((entry) => entry.id === id)) return;
         this.loaded[id] = conversation;
         this.activeId = id;
         this.error = "";
@@ -745,7 +778,15 @@ Alpine.data("chat", () => {
     },
 
     async remove(item) {
+      if (this.isBusy(item.id)) {
+        toast("该记录正在生成中，请稍后再删除", "warning");
+        return;
+      }
       if (!await confirmDialog({ title: "删除记录", text: `确定删除「${item.title}」吗？`, ok: "删除" })) return;
+      if (this.isBusy(item.id)) {
+        toast("该记录正在生成中，请稍后再删除", "warning");
+        return;
+      }
       try {
         await api(`/api/conversations/${item.id}`, { method: "DELETE" });
         this.list = this.list.filter((entry) => entry.id !== item.id);
@@ -760,7 +801,12 @@ Alpine.data("chat", () => {
     },
 
     async clearAll() {
+      if (this.hasBusy) {
+        toast("当前有正在进行的生成任务，请等待完成后再清空", "warning");
+        return;
+      }
       if (!await confirmDialog({ title: "清空记录", text: "删除全部创作记录，此操作无法撤销。", ok: "全部删除" })) return;
+      if (this.hasBusy) return;
       try {
         await api("/api/conversations", { method: "DELETE" });
         selectionSeq++;
@@ -893,11 +939,17 @@ Alpine.data("chat", () => {
     async sendChat() {
       const extra = { web_search: this.webSearch, reasoning_effort: this.effort };
       const body = { model: this.model, stream: true, ...(this.effort && { reasoning: { effort: this.effort } }), ...(this.webSearch && { tools: [{ type: "web_search" }] }) };
-      this.loading = true;
+      let busyId = this.active ? this.activeId : null;
+      this.beginOp();
+      this.markBusy(busyId, 1);
       this.error = "";
       let id, base, turn, output = "";
       try {
         ({ id, messages: base, turn } = await this.begin("chat", this.model, this.input || "图片提问", userContent(this.input, this.images), extra));
+        if (busyId == null) {
+          busyId = id;
+          this.markBusy(busyId, 1);
+        }
         this.input = "";
         this.images = [];
         await api.stream("/v1/responses", { ...body, input: turn }, (event) => {
@@ -910,25 +962,33 @@ Alpine.data("chat", () => {
         this.error = error.message;
         if (id && !output) await this.save(id, { messages: [...base, { role: "assistant", content: error.message }] }).catch(() => {});
       } finally {
-        this.loading = false;
+        this.markBusy(busyId, -1);
+        this.endOp();
       }
     },
 
     async sendSpeech() {
       const { input, voice, format } = this;
-      this.loading = true;
+      let busyId = this.active ? this.activeId : null;
+      this.beginOp();
+      this.markBusy(busyId, 1);
       this.error = "";
       let id, base;
       try {
         ({ id, messages: base } = await this.begin("speech", voice, input, input, { voice, format }));
+        if (busyId == null) {
+          busyId = id;
+          this.markBusy(busyId, 1);
+        }
         this.input = "";
         const blob = await api.blob("/v1/audio/speech", { method: "POST", body: { input, voice, response_format: format } });
         await this.save(id, { messages: [...base, { role: "assistant", content: [{ type: "audio", url: await readDataUrl(blob), format }] }] });
       } catch (error) {
         this.error = error.message;
-        if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `合成失败：${error.message}` }] });
+        if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `合成失败：${error.message}` }] }).catch(() => {});
       } finally {
-        this.loading = false;
+        this.markBusy(busyId, -1);
+        this.endOp();
       }
     },
 
@@ -937,19 +997,26 @@ Alpine.data("chat", () => {
       const form = new FormData();
       form.append("file", file);
       form.append("model", "gpt-transcribe");
-      this.loading = true;
+      let busyId = this.active ? this.activeId : null;
+      this.beginOp();
+      this.markBusy(busyId, 1);
       this.error = "";
       let id, base;
       try {
         ({ id, messages: base } = await this.begin("transcription", "gpt-transcribe", file.name, [{ type: "audio_file", name: file.name, size: file.size }], {}));
+        if (busyId == null) {
+          busyId = id;
+          this.markBusy(busyId, 1);
+        }
         this.audio = null;
         const { text } = await api("/v1/audio/transcriptions", { method: "POST", body: form });
         await this.save(id, { messages: [...base, { role: "assistant", content: text }] });
       } catch (error) {
         this.error = error.message;
-        if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `转写失败：${error.message}` }] });
+        if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `转写失败：${error.message}` }] }).catch(() => {});
       } finally {
-        this.loading = false;
+        this.markBusy(busyId, -1);
+        this.endOp();
       }
     },
 
@@ -1002,12 +1069,18 @@ Alpine.data("chat", () => {
     async runImageTurn(prompt, model, settings, refs) {
       const turn = { prompt, model, settings: { ...settings }, references: refs.map(({ id, name, url }) => ({ id, name, url })) };
       const extra = { image_settings: turn.settings };
-      this.loading = true;
+      let busyId = this.active ? this.activeId : null;
+      this.beginOp();
+      this.markBusy(busyId, 1);
       this.error = "";
       let id, base, parts = [];
       const assistant = (content) => ({ role: "assistant", content, image_turn: turn });
       try {
         ({ id, messages: base } = await this.begin("image", model, prompt, userContent(prompt, refs), extra));
+        if (busyId == null) {
+          busyId = id;
+          this.markBusy(busyId, 1);
+        }
         this.input = "";
         this.images = [];
         const first = await this.submitImage(prompt, model, settings, refs);
@@ -1020,7 +1093,8 @@ Alpine.data("chat", () => {
         this.error = error.message;
         if (id) await this.save(id, { messages: [...base, assistant(parts.length ? parts.map((part) => running(part) ? { ...part, status: "error", error: error.message } : part) : `生成失败：${error.message}`)] }).catch(() => {});
       } finally {
-        this.loading = false;
+        this.markBusy(busyId, -1);
+        this.endOp();
       }
     },
 
@@ -1028,15 +1102,19 @@ Alpine.data("chat", () => {
     async poll(id) {
       if (this.polling.has(id)) return;
       this.polling.add(id);
+      this.markBusy(id, 1);
       try {
-        while (!this.gone && this.loaded[id]) {
-          const ids = this.loaded[id].messages.flatMap((message) => this.parts(message, "image_task")).filter(running).map((part) => part.task_id);
+        while (!this.gone) {
+          const current = this.loaded[id];
+          if (!current) break;
+          const ids = current.messages.flatMap((message) => this.parts(message, "image_task")).filter(running).map((part) => part.task_id);
           if (!ids.length) break;
           await sleep(2000);
           if (this.gone || !this.loaded[id]) break;
           const found = new Map((await api(`/api/tasks?ids=${ids}`)).items.map((task) => [String(task.id), task]));
-          if (this.gone || !this.loaded[id]) break;
-          const messages = this.loaded[id].messages.map((message) => this.parts(message, "image_task").some((part) => found.has(part.task_id)) ? { ...message, content: message.content.map((part) => found.has(part.task_id) ? imagePart(found.get(part.task_id), part.index, part.total, part.ratio) : part) } : message);
+          const latest = this.loaded[id];
+          if (this.gone || !latest) break;
+          const messages = latest.messages.map((message) => this.parts(message, "image_task").some((part) => found.has(part.task_id)) ? { ...message, content: message.content.map((part) => found.has(part.task_id) ? imagePart(found.get(part.task_id), part.index, part.total, part.ratio) : part) } : message);
           await this.save(id, { messages });
         }
         this.loadQuota();
@@ -1044,16 +1122,22 @@ Alpine.data("chat", () => {
         this.error = error.message;
       } finally {
         this.polling.delete(id);
+        this.markBusy(id, -1);
       }
     },
 
     async retryTask(messageIndex, failed, turn) {
-      if (retrying.has(failed.task_id)) return;
-      retrying.add(failed.task_id);
       const id = this.activeId;
-      this.loading = true;
+      if (id == null || !this.loaded[id] || retrying.has(failed.task_id)) return;
+      retrying.add(failed.task_id);
+      this.beginOp();
+      this.markBusy(id, 1);
       this.error = "";
-      const replace = (taskId, part) => this.loaded[id] && this.save(id, { messages: this.loaded[id].messages.map((message, index) => index === messageIndex ? { ...message, content: message.content.map((item) => item.task_id === taskId ? part : item) } : message) });
+      const replace = (taskId, part) => {
+        const record = this.loaded[id];
+        if (!record) return Promise.resolve();
+        return this.save(id, { messages: record.messages.map((message, index) => index === messageIndex ? { ...message, content: message.content.map((item) => item.task_id === taskId ? part : item) } : message) });
+      };
       try {
         const previous = (await api(`/api/tasks?ids=${failed.task_id}`)).items[0];
         const refs = turn.references || [];
@@ -1073,7 +1157,8 @@ Alpine.data("chat", () => {
         this.error = error.message;
       } finally {
         retrying.delete(failed.task_id);
-        this.loading = retrying.size > 0;
+        this.markBusy(id, -1);
+        this.endOp();
       }
     },
 
@@ -1141,7 +1226,8 @@ Alpine.data("chat", () => {
 
     openImage(message, part) {
       const done = this.parts(message, "image_task").filter((item) => item.url);
-      lightbox(done.map((item) => ({ src: item.url })), done.indexOf(part));
+      const prompt = message.image_turn?.prompt || "";
+      lightbox(done.map((item) => ({ src: item.url, prompt })), done.indexOf(part));
     },
 
     turnMeta(turn) {
@@ -1712,7 +1798,8 @@ Alpine.data("gallery", () => ({
   items: [],
   storage: null,
   loading: true,
-  busy: "",
+  busy: null,
+  query: "",
   range: [],
   view: "card",
   page: 1,
@@ -1727,11 +1814,12 @@ Alpine.data("gallery", () => ({
 
   get filters() {
     const [start_date, end_date] = this.range;
-    return { start_date, end_date };
+    const query = this.query.trim();
+    return { query, start_date, end_date };
   },
 
   get filtered() {
-    return Boolean(this.range.length);
+    return Boolean(this.query.trim() || this.range.length);
   },
 
   get paged() {
@@ -1746,14 +1834,19 @@ Alpine.data("gallery", () => ({
     return this.items.length > 0 && this.items.every((item) => this.selected.includes(item.rel));
   },
 
-  async load() {
+  imageMeta(item) {
+    return [fmtBytes(item.size), item.width && item.height ? `${item.width} × ${item.height}` : ""].filter(Boolean).join(" · ");
+  },
+
+  async load(resetPage = false) {
     this.loading = true;
     try {
       const [list, storage] = await Promise.all([api(`/api/images?${new URLSearchParams(Object.entries(this.filters).filter(([, value]) => value))}`), api("/api/images/storage")]);
       this.items = list.items;
       this.storage = storage;
       this.selected = this.selected.filter((rel) => list.items.some((item) => item.rel === rel));
-      this.page = 1;
+      const maxPage = Math.max(1, Math.ceil(this.items.length / this.size));
+      this.page = resetPage ? 1 : Math.min(this.page, maxPage);
     } catch (error) {
       toast(error.message);
     } finally {
@@ -1768,7 +1861,7 @@ Alpine.data("gallery", () => ({
     } catch (error) {
       toast(error.message);
     } finally {
-      this.busy = "";
+      this.busy = null;
     }
   },
 
@@ -1777,7 +1870,7 @@ Alpine.data("gallery", () => ({
   },
 
   preview(item) {
-    lightbox(this.items.map((row) => ({ src: row.url, meta: `${fmtBytes(row.size)} · ${row.width} × ${row.height}` })), this.items.indexOf(item));
+    lightbox(this.items.map((row) => ({ src: row.url, meta: this.imageMeta(row), prompt: row.prompt || "" })), this.items.indexOf(item));
   },
 
   download(item) {
@@ -1785,13 +1878,16 @@ Alpine.data("gallery", () => ({
   },
 
   downloadSelected() {
-    this.run("download", async () => saveBlob(await api.blob("/api/images/download", { method: "POST", body: { paths: this.selected } }), "images.zip"));
+    const paths = [...this.selected];
+    if (!paths.length) return;
+    this.run("download", async () => saveBlob(await api.blob("/api/images/download", { method: "POST", body: { paths } }), "images.zip"));
   },
 
   async remove(body, title, text) {
     if (!await confirmDialog({ title, text, ok: "删除" })) return;
+    const payload = body.paths ? { ...body, paths: [...body.paths] } : body;
     await this.run("delete", async () => {
-      await api("/api/images/delete", { method: "POST", body });
+      await api("/api/images/delete", { method: "POST", body: payload });
       await this.load();
     });
   },
@@ -2280,7 +2376,43 @@ Alpine.store("confirm", {
   },
 });
 
-Alpine.store("lightbox", { open: false, images: [], index: 0, zoom: false });
+Alpine.store("lightbox", {
+  open: false,
+  images: [],
+  index: 0,
+  zoom: false,
+  copied: false,
+  _copyTimer: 0,
+  get current() {
+    return this.images[this.index] || null;
+  },
+  step(delta) {
+    const next = this.index + delta;
+    if (next < 0 || next >= this.images.length) return;
+    this.index = next;
+    this.zoom = false;
+    this.copied = false;
+    clearTimeout(this._copyTimer);
+  },
+  close() {
+    this.open = false;
+    this.zoom = false;
+    this.copied = false;
+    clearTimeout(this._copyTimer);
+  },
+  async copyPrompt() {
+    const prompt = this.current?.prompt;
+    if (!prompt) return;
+    try {
+      await writeClipboard(prompt);
+      this.copied = true;
+      clearTimeout(this._copyTimer);
+      this._copyTimer = setTimeout(() => { this.copied = false; }, 1500);
+    } catch (error) {
+      toast(error.message);
+    }
+  },
+});
 
 Alpine.magic("time", () => fmtTime);
 Alpine.magic("short", () => fmtShort);

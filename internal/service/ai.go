@@ -464,7 +464,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, lease.AccountID, false, conversationID == "" && imageRetryable(imageErr), imageErr
 	}
-	stored, err := s.images.Save(ctx, data, request.BaseURL)
+	stored, err := s.images.Save(ctx, data, request.BaseURL, request.Prompt)
 	if err != nil {
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email

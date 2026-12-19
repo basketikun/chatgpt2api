@@ -154,21 +154,28 @@
 
   <!-- 图片查看器 -->
   <div class="lightbox" x-data x-show="$store.lightbox.open" x-cloak
-       @keydown.escape.window="$store.lightbox.open = false"
-       @keydown.left.window="$store.lightbox.open && $store.lightbox.index > 0 && ($store.lightbox.index--, $store.lightbox.zoom = false)"
-       @keydown.right.window="$store.lightbox.open && $store.lightbox.index < $store.lightbox.images.length - 1 && ($store.lightbox.index++, $store.lightbox.zoom = false)"
-       @click.self="$store.lightbox.open = false">
-    <template x-if="$store.lightbox.open">
-      <img :src="$store.lightbox.images[$store.lightbox.index].src" alt="" :class="{ zoomed: $store.lightbox.zoom }" @click="$store.lightbox.zoom = !$store.lightbox.zoom">
+       @keydown.escape.window="$store.lightbox.open && $store.lightbox.close()"
+       @keydown.left.window="$store.lightbox.open && $store.lightbox.step(-1)"
+       @keydown.right.window="$store.lightbox.open && $store.lightbox.step(1)"
+       @click.self="$store.lightbox.close()">
+    <template x-if="$store.lightbox.open && $store.lightbox.current">
+      <img :src="$store.lightbox.current.src" alt="" :class="{ zoomed: $store.lightbox.zoom }" @click="$store.lightbox.zoom = !$store.lightbox.zoom">
     </template>
     <div class="lightbox-bar row">
-      <span class="chip num" x-show="$store.lightbox.images[$store.lightbox.index]?.meta" x-text="$store.lightbox.images[$store.lightbox.index]?.meta"></span>
+      <span class="chip num" x-show="$store.lightbox.current?.meta" x-text="$store.lightbox.current?.meta"></span>
       <span class="chip num" x-show="$store.lightbox.images.length > 1" x-text="($store.lightbox.index + 1) + ' / ' + $store.lightbox.images.length"></span>
-      <a class="btn btn-sm btn-circle" :href="$store.lightbox.images[$store.lightbox.index]?.src" download aria-label="下载图片"><ui-icon name="download"></ui-icon></a>
-      <button type="button" class="btn btn-sm btn-circle" aria-label="关闭" @click="$store.lightbox.open = false"><ui-icon name="x"></ui-icon></button>
+      <a class="btn btn-sm btn-circle" :href="$store.lightbox.current?.src" download aria-label="下载图片"><ui-icon name="download"></ui-icon></a>
+      <button type="button" class="btn btn-sm btn-circle" aria-label="关闭" @click="$store.lightbox.close()"><ui-icon name="x"></ui-icon></button>
     </div>
-    <button type="button" class="lightbox-nav lightbox-prev btn btn-circle" aria-label="上一张" x-show="$store.lightbox.index > 0" @click="$store.lightbox.index--; $store.lightbox.zoom = false"><ui-icon name="chevron-left"></ui-icon></button>
-    <button type="button" class="lightbox-nav lightbox-next btn btn-circle" aria-label="下一张" x-show="$store.lightbox.index < $store.lightbox.images.length - 1" @click="$store.lightbox.index++; $store.lightbox.zoom = false"><ui-icon name="chevron-right"></ui-icon></button>
+    <div class="lightbox-prompt" x-show="$store.lightbox.current?.prompt && !$store.lightbox.zoom" @click.stop>
+      <div class="lightbox-prompt-text" x-text="$store.lightbox.current?.prompt"></div>
+      <button type="button" class="btn btn-xs lightbox-prompt-copy" @click="$store.lightbox.copyPrompt()">
+        <ui-icon :name="$store.lightbox.copied ? 'check' : 'copy'" class="icon-sm"></ui-icon>
+        <span x-text="$store.lightbox.copied ? '已复制' : '复制提示词'"></span>
+      </button>
+    </div>
+    <button type="button" class="lightbox-nav lightbox-prev btn btn-circle" aria-label="上一张" x-show="$store.lightbox.index > 0" @click="$store.lightbox.step(-1)"><ui-icon name="chevron-left"></ui-icon></button>
+    <button type="button" class="lightbox-nav lightbox-next btn btn-circle" aria-label="下一张" x-show="$store.lightbox.index < $store.lightbox.images.length - 1" @click="$store.lightbox.step(1)"><ui-icon name="chevron-right"></ui-icon></button>
   </div>
 
   <!-- 页面模板：路由按 id 克隆到主内容区 -->
@@ -311,7 +318,7 @@
         <button type="button" class="btn btn-sm chat-new" @click="newRecord()"><ui-icon name="square-pen" class="icon-sm"></ui-icon>新建</button>
         <div class="row row-between chat-side-head">
           <span>记录 <span class="num" x-text="list.length"></span></span>
-          <button type="button" class="btn btn-ghost btn-xs btn-square btn-plain text-danger" aria-label="清空" x-show="list.length" :disabled="loading" @click="clearAll()"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
+          <button type="button" class="btn btn-ghost btn-xs btn-square btn-plain text-danger" aria-label="清空" x-show="list.length" :disabled="hasBusy" @click="clearAll()"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
         </div>
         <nav class="chat-list" aria-label="创作记录">
           <template x-for="item in list" :key="item.id">
@@ -320,7 +327,7 @@
                 <ui-icon :name="recordIcons[item.type]" class="icon-sm text-subtle"></ui-icon>
                 <span class="truncate" x-text="item.title"></span>
               </button>
-              <button type="button" class="btn btn-ghost btn-xs btn-square chat-item-delete tooltip tooltip-left" data-tip="删除" aria-label="删除" :disabled="loading" @click="remove(item)"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
+              <button type="button" class="btn btn-ghost btn-xs btn-square chat-item-delete tooltip tooltip-left" :data-tip="isBusy(item.id) ? '生成中，暂不可删除' : '删除'" aria-label="删除" :disabled="isBusy(item.id)" @click="remove(item)"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
             </div>
           </template>
           <div class="empty" x-show="!list.length"><ui-icon name="history"></ui-icon>暂无记录</div>
@@ -1115,9 +1122,9 @@
       <div class="page-head">
         <h1 class="title-page">图库</h1>
         <div class="row row-wrap">
-          <button type="button" class="btn btn-sm" :disabled="busy" @click="compress()"><span class="loading loading-spinner loading-xs" x-show="busy === 'compress'"></span><ui-icon name="archive" class="icon-sm" x-show="busy !== 'compress'"></ui-icon>压缩优化</button>
-          <button type="button" class="btn btn-sm" :disabled="busy" @click="cleanup.open = true"><ui-icon name="eraser" class="icon-sm"></ui-icon>清理空间</button>
-          <button type="button" class="btn btn-sm btn-error btn-soft" :disabled="busy" @click="byDate = { open: true, date: '' }"><ui-icon name="calendar-days" class="icon-sm"></ui-icon>按日期删除</button>
+          <button type="button" class="btn btn-sm" :disabled="Boolean(busy)" @click="compress()"><span class="loading loading-spinner loading-xs" x-show="busy === 'compress'"></span><ui-icon name="archive" class="icon-sm" x-show="busy !== 'compress'"></ui-icon>压缩优化</button>
+          <button type="button" class="btn btn-sm" :disabled="Boolean(busy)" @click="cleanup.open = true"><ui-icon name="eraser" class="icon-sm"></ui-icon>清理空间</button>
+          <button type="button" class="btn btn-sm btn-error btn-soft" :disabled="Boolean(busy)" @click="byDate = { open: true, date: '' }"><ui-icon name="calendar-days" class="icon-sm"></ui-icon>按日期删除</button>
           <button type="button" class="btn btn-ghost btn-sm btn-square tooltip tooltip-left" data-tip="刷新" aria-label="刷新" :disabled="loading" @click="load()"><ui-icon name="refresh-cw" class="icon-sm" :class="{ spin: loading }"></ui-icon></button>
         </div>
       </div>
@@ -1149,7 +1156,11 @@
         </template>
 
         <div class="row row-wrap">
-          <ui-date class="gallery-range" mode="range" placeholder="创建日期" x-model="range" @input="load()"></ui-date>
+          <label class="input input-sm search-input">
+            <ui-icon name="search" class="icon-sm text-subtle"></ui-icon>
+            <input type="search" placeholder="搜索文件名或提示词" x-model="query" @input.debounce.300ms="load(true)">
+          </label>
+          <ui-date class="gallery-range" mode="range" placeholder="创建日期" x-model="range" @input="load(true)"></ui-date>
           <span class="spacer"></span>
           <div class="tabs tabs-box tabs-sm" role="tablist">
             <button type="button" role="tab" class="tab" :class="{ 'tab-active': view === 'card' }" @click="view = 'card'">卡片</button>
@@ -1169,11 +1180,11 @@
               <template x-if="selected.length">
                 <div class="row">
                   <button type="button" class="btn btn-ghost btn-sm" @click="selected = []">取消选择</button>
-                  <button type="button" class="btn btn-sm" :disabled="busy" @click="downloadSelected()"><span class="loading loading-spinner loading-xs" x-show="busy === 'download'"></span><ui-icon name="download" class="icon-sm" x-show="busy !== 'download'"></ui-icon>下载所选</button>
-                  <button type="button" class="btn btn-sm btn-error btn-soft" :disabled="busy" @click="remove({ paths: selected }, '删除所选图片', `删除所选的 ${selected.length} 张图片后无法恢复。`)"><ui-icon name="trash-2" class="icon-sm"></ui-icon>删除所选</button>
+                  <button type="button" class="btn btn-sm" :disabled="Boolean(busy)" @click="downloadSelected()"><span class="loading loading-spinner loading-xs" x-show="busy === 'download'"></span><ui-icon name="download" class="icon-sm" x-show="busy !== 'download'"></ui-icon>下载所选</button>
+                  <button type="button" class="btn btn-sm btn-error btn-soft" :disabled="Boolean(busy)" @click="remove({ paths: [...selected] }, '删除所选图片', `删除所选的 ${selected.length} 张图片后无法恢复。`)"><ui-icon name="trash-2" class="icon-sm"></ui-icon>删除所选</button>
                 </div>
               </template>
-              <button type="button" class="btn btn-sm btn-error btn-soft" x-show="filtered && !selected.length" :disabled="busy || !items.length" @click="remove({ ...filters, all_matching: true }, '删除符合条件的图片', `删除当前筛选出的 ${items.length} 张图片后无法恢复。`)"><ui-icon name="trash-2" class="icon-sm"></ui-icon>删除筛选结果</button>
+              <button type="button" class="btn btn-sm btn-error btn-soft" x-show="filtered && !selected.length" :disabled="Boolean(busy) || !items.length" @click="remove({ ...filters, all_matching: true }, '删除符合条件的图片', `删除当前筛选出的 ${items.length} 张图片后无法恢复。`)"><ui-icon name="trash-2" class="icon-sm"></ui-icon>删除筛选结果</button>
             </div>
           </div>
 
@@ -1185,13 +1196,15 @@
                     <img :src="item.thumbnail_url" alt="" loading="lazy" @error="$el.src !== item.url && ($el.src = item.url)">
                   </button>
                   <input type="checkbox" class="checkbox checkbox-sm gallery-check" :checked="selected.includes(item.rel)" aria-label="选择" @change="toggle([item.rel], $event.target.checked)">
-                  <span class="gallery-meta num" x-text="$bytes(item.size) + ' · ' + item.width + ' × ' + item.height"></span>
+                  <span class="gallery-meta num" x-text="imageMeta(item)"></span>
                 </div>
-                <div class="row">
+                <p class="gallery-prompt copyable" x-show="item.prompt" :title="item.prompt" x-text="item.prompt" @click="$copy(item.prompt)"></p>
+                <div class="row gallery-card-foot">
                   <span class="grow truncate text-xs text-muted num" x-text="item.created_at"></span>
-                  <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="下载" aria-label="下载" @click="download(item)"><ui-icon name="download" class="icon-sm"></ui-icon></button>
+                  <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" x-show="item.prompt" data-tip="复制提示词" aria-label="复制提示词" @click="$copy(item.prompt)"><ui-icon name="copy" class="icon-sm"></ui-icon></button>
+                  <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="下载" aria-label="下载" :disabled="Boolean(busy)" @click="download(item)"><ui-icon name="download" class="icon-sm"></ui-icon></button>
                   <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="复制地址" aria-label="复制地址" @click="$copy(item.url)"><ui-icon name="link-2" class="icon-sm"></ui-icon></button>
-                  <button type="button" class="btn btn-ghost btn-xs btn-square tooltip text-danger" data-tip="删除" aria-label="删除" @click="remove({ paths: [item.rel] }, '删除图片', '删除后无法恢复。')"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
+                  <button type="button" class="btn btn-ghost btn-xs btn-square tooltip text-danger" data-tip="删除" aria-label="删除" :disabled="Boolean(busy)" @click="remove({ paths: [item.rel] }, '删除图片', '删除后无法恢复。')"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
                 </div>
               </div>
             </template>
@@ -1202,7 +1215,7 @@
               <thead>
                 <tr>
                   <th class="col-check"><input type="checkbox" class="checkbox checkbox-sm" aria-label="本页全选" :checked="pageSelected" @change="toggle(paged.map((item) => item.rel), $event.target.checked)"></th>
-                  <th>图片</th><th>名称</th><th>创建时间</th><th>尺寸</th><th>大小</th><th class="col-actions">操作</th>
+                  <th>图片</th><th>名称</th><th>提示词</th><th>创建时间</th><th>尺寸</th><th>大小</th><th class="col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -1215,13 +1228,20 @@
                       </button>
                     </td>
                     <td class="gallery-name"><span class="mono copyable truncate" title="点击复制地址" x-text="item.name" @click="$copy(item.url)"></span></td>
+                    <td class="gallery-prompt-cell">
+                      <div class="row row-xs" x-show="item.prompt">
+                        <span class="copyable truncate" :title="item.prompt" x-text="item.prompt" @click="$copy(item.prompt)"></span>
+                        <button type="button" class="btn btn-ghost btn-xs btn-square tooltip shrink-0" data-tip="复制提示词" aria-label="复制提示词" @click="$copy(item.prompt)"><ui-icon name="copy" class="icon-sm"></ui-icon></button>
+                      </div>
+                      <span class="text-subtle" x-show="!item.prompt">—</span>
+                    </td>
                     <td class="num text-muted nowrap" x-text="item.created_at"></td>
-                    <td class="num nowrap" x-text="item.width + ' × ' + item.height"></td>
+                    <td class="num nowrap" x-text="item.width && item.height ? item.width + ' × ' + item.height : '—'"></td>
                     <td class="num nowrap" x-text="$bytes(item.size)"></td>
                     <td class="col-actions">
                       <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="预览" aria-label="预览" @click="preview(item)"><ui-icon name="maximize-2" class="icon-sm"></ui-icon></button>
-                      <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="下载" aria-label="下载" :disabled="busy" @click="download(item)"><ui-icon name="download" class="icon-sm"></ui-icon></button>
-                      <button type="button" class="btn btn-ghost btn-sm btn-square tooltip text-danger" data-tip="删除" aria-label="删除" :disabled="busy" @click="remove({ paths: [item.rel] }, '删除图片', `删除「${item.name}」后无法恢复。`)"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
+                      <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="下载" aria-label="下载" :disabled="Boolean(busy)" @click="download(item)"><ui-icon name="download" class="icon-sm"></ui-icon></button>
+                      <button type="button" class="btn btn-ghost btn-sm btn-square tooltip text-danger" data-tip="删除" aria-label="删除" :disabled="Boolean(busy)" @click="remove({ paths: [item.rel] }, '删除图片', `删除「${item.name}」后无法恢复。`)"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
                     </td>
                   </tr>
                 </template>
@@ -1245,7 +1265,7 @@
           <div role="alert" class="alert alert-soft alert-warning"><ui-icon name="triangle-alert"></ui-icon><span>图片及缩略图会被永久删除，无法恢复。</span></div>
           <div class="modal-action">
             <button type="button" class="btn btn-sm" @click="byDate.open = false">取消</button>
-            <button type="submit" class="btn btn-sm btn-error" :disabled="!byDate.date || busy"><span class="loading loading-spinner loading-xs" x-show="busy === 'delete'"></span>删除</button>
+            <button type="submit" class="btn btn-sm btn-error" :disabled="!byDate.date || Boolean(busy)"><span class="loading loading-spinner loading-xs" x-show="busy === 'delete'"></span>删除</button>
           </div>
         </form>
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
@@ -1260,7 +1280,7 @@
           </label>
           <div class="modal-action">
             <button type="button" class="btn btn-sm" @click="cleanup.open = false">取消</button>
-            <button type="submit" class="btn btn-sm btn-error" :disabled="!cleanup.target || busy"><span class="loading loading-spinner loading-xs" x-show="busy === 'cleanup'"></span>开始清理</button>
+            <button type="submit" class="btn btn-sm btn-error" :disabled="!cleanup.target || Boolean(busy)"><span class="loading loading-spinner loading-xs" x-show="busy === 'cleanup'"></span>开始清理</button>
           </div>
         </form>
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>

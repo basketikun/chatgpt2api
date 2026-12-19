@@ -19,6 +19,7 @@ type File struct {
 	Local       bool   `gorm:"not null"`
 	WebDAV      bool   `gorm:"not null"`
 	RemoteURL   string `gorm:"type:text;not null"`
+	Prompt      string `gorm:"type:text;not null;default:''"`
 	Width       *int
 	Height      *int
 	CreatedAt   string `gorm:"size:32;not null;index"`
