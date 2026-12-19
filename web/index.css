@@ -3,7 +3,8 @@
  * 第一层是原始色板（palette），第二层是语义 Token（surface / text / border / status），
  * 第三层把语义 Token 映射到 daisyUI 主题变量，让组件库与自定义样式共用同一套数值。
  */
-:root {
+:root,
+:root[data-theme="light"] {
   color-scheme: light;
 
   /* 原始色板：中性色取 zinc 色相，状态色只保留每类一个主色和一个浅底色 */
@@ -30,8 +31,12 @@
   /* 语义色：页面只使用这一层 */
   --color-surface: var(--palette-white);
   --color-surface-muted: var(--palette-gray-50);
+  --color-surface-elevated: var(--palette-white);
+  --color-surface-popover: var(--palette-white);
+  --color-surface-input: var(--palette-white);
   --color-surface-chip: #f4f4f4;
   --color-surface-hover: var(--palette-gray-100);
+  --color-tab-active: var(--palette-white);
   --color-surface-inverse: var(--palette-gray-900);
   --color-border: var(--palette-gray-200);
   --color-border-strong: var(--palette-gray-300);
@@ -40,6 +45,19 @@
   --color-text-muted: var(--palette-gray-500);
   --color-text-subtle: var(--palette-gray-400);
   --color-text-inverse: var(--palette-white);
+  --color-code-bg: var(--palette-gray-900);
+  --color-code-border: transparent;
+  --color-code-text: var(--palette-gray-100);
+  --color-code-selection: rgb(255 255 255 / 0.22);
+  --color-selection: var(--palette-gray-200);
+  --color-shimmer: rgb(255 255 255 / 0.65);
+  --color-media-badge-bg: rgb(9 9 11 / 68%);
+  --color-media-badge-text: var(--palette-white);
+  --color-lightbox-btn-bg: rgb(0 0 0 / 50%);
+  --color-lightbox-btn-hover: rgb(0 0 0 / 72%);
+  --color-lightbox-btn-text: var(--palette-white);
+  --color-tooltip-bg: var(--palette-gray-900);
+  --color-tooltip-text: var(--palette-white);
   --color-success: var(--palette-green-500);
   --color-success-soft: var(--palette-green-50);
   --color-warning: var(--palette-amber-500);
@@ -105,6 +123,7 @@
   --radius-dialog: var(--radius-xl);
 
   /* 阴影：只给浮层使用，平面卡片不加阴影 */
+  --shadow-tab: 0 1px 2px rgb(0 0 0 / 6%);
   --shadow-popover: 0 12px 32px -12px rgb(24 24 27 / 24%), 0 0 0 1px var(--color-border);
   --shadow-dialog: 0 24px 64px -24px rgb(24 24 27 / 32%);
 
@@ -143,13 +162,86 @@
   --noise: 0;
 }
 
+/* 深色主题：深灰分层色板，避免纯黑与高饱和刺眼亮色 */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-surface: #161618;
+  --color-surface-muted: #1e1e22;
+  --color-surface-elevated: #1c1c20;
+  --color-surface-popover: #222227;
+  --color-surface-input: #19191d;
+  --color-surface-chip: #26262c;
+  --color-surface-hover: #28282f;
+  --color-tab-active: #2e2e36;
+  --color-surface-inverse: #ececef;
+  --color-border: #2c2c34;
+  --color-border-strong: #3e3e48;
+  --color-text: #ececef;
+  --color-text-secondary: #c4c4cc;
+  --color-text-muted: #9494a0;
+  --color-text-subtle: #6e6e7a;
+  --color-text-inverse: #161618;
+  --color-code-bg: #101012;
+  --color-code-border: #27272e;
+  --color-code-text: #e4e4e7;
+  --color-code-selection: rgb(255 255 255 / 0.22);
+  --color-selection: rgb(161 161 170 / 0.28);
+  --color-shimmer: rgb(255 255 255 / 0.08);
+  --color-media-badge-bg: rgb(9 9 11 / 74%);
+  --color-media-badge-text: #f4f4f5;
+  --color-lightbox-btn-bg: rgb(24 24 27 / 72%);
+  --color-lightbox-btn-hover: rgb(39 39 46 / 88%);
+  --color-lightbox-btn-text: #f4f4f5;
+  --color-tooltip-bg: #2d2d35;
+  --color-tooltip-text: #f4f4f5;
+  --color-success: #34c76b;
+  --color-success-soft: rgb(52 199 107 / 14%);
+  --color-warning: #e5a024;
+  --color-warning-soft: rgb(229 160 36 / 14%);
+  --color-danger: #f06565;
+  --color-danger-soft: rgb(240 101 101 / 15%);
+  --color-info: #60a5fa;
+  --color-info-soft: rgb(96 165 250 / 15%);
+  --color-overlay: rgb(0 0 0 / 64%);
+  --color-scrim: rgb(5 5 7 / 92%);
+
+  --chart-1: #3fb977;
+  --chart-2: #ef6464;
+  --chart-3: #52525b;
+  --chart-4: #a295f8;
+  --chart-grid: #26262c;
+
+  --shadow-tab: 0 1px 2px rgb(0 0 0 / 32%), 0 0 0 1px rgb(255 255 255 / 5%);
+  --shadow-popover: 0 16px 36px -12px rgb(0 0 0 / 68%), 0 0 0 1px var(--color-border-strong);
+  --shadow-dialog: 0 24px 64px -24px rgb(0 0 0 / 76%), 0 0 0 1px var(--color-border);
+
+  --color-base-100: var(--color-surface);
+  --color-base-200: var(--color-surface-muted);
+  --color-base-300: var(--color-border);
+  --color-base-content: var(--color-text);
+  --color-primary: #ececef;
+  --color-primary-content: #161618;
+  --color-secondary: #a295f8;
+  --color-secondary-content: #161618;
+  --color-accent: var(--color-success);
+  --color-accent-content: #0c1d12;
+  --color-neutral: #a1a1aa;
+  --color-neutral-content: #161618;
+  --color-info-content: #0c1729;
+  --color-success-content: #ffffff;
+  --color-warning-content: #1f1404;
+  --color-error: var(--color-danger);
+  --color-error-content: #ffffff;
+}
+
 /* 连续圆角（超椭圆）：浏览器支持时启用，同时放大半径保持与普通圆角相同的视觉尺寸 */
 @supports (corner-shape: squircle) {
   :root {
     --corner-scale: 1.6;
   }
 
-  .btn, .input, .select, .textarea, .card, .panel, .modal-box, .badge, .menu :where(li > *), .tabs-box, .tab, .alert, .dropdown-popover, .thumb, .tile, .composer, .bubble, .chip, ui-select > button, ui-date > button, .date-day {
+  .btn, .input, .select, .textarea, .card, .panel, .modal-box, .badge, .menu :where(li > *), .tabs-box, .tab, .theme-switch, .theme-option, .alert, .dropdown-popover, .thumb, .tile, .composer, .bubble, .chip, ui-select > button, ui-date > button, .date-day {
     corner-shape: squircle;
   }
 }
@@ -186,11 +278,11 @@ a {
 }
 
 ::selection {
-  background: var(--palette-gray-200);
+  background: var(--color-selection);
 }
 
-.code ::selection, .code::selection {
-  background: rgb(255 255 255 / 0.22);
+.code ::selection, .code::selection, .markdown pre ::selection, .markdown pre::selection {
+  background: var(--color-code-selection);
   color: inherit;
 }
 
@@ -428,8 +520,48 @@ ui-icon.icon-lg {
 .sidebar-foot {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  padding: 0 var(--space-1) 0 var(--space-3);
+  gap: var(--space-1);
+  padding: 0 var(--space-1) 0 var(--space-2);
+}
+
+:root[data-theme="dark"] .sidebar {
+  border-right: 1px solid var(--color-border);
+}
+
+/* 主题三态切换器（跟随系统 / 浅色 / 深色） */
+.theme-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 3px;
+  border-radius: var(--radius-control);
+  background: var(--color-surface-muted);
+}
+
+.theme-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-xs);
+  height: var(--control-xs);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease);
+}
+
+.theme-option:hover {
+  color: var(--color-text);
+}
+
+.theme-option.active {
+  background: var(--color-tab-active);
+  color: var(--color-text);
+  box-shadow: var(--shadow-tab);
 }
 
 .main {
@@ -456,6 +588,7 @@ ui-icon.icon-lg {
     gap: var(--space-2);
     height: 48px;
     padding: 0 var(--space-3);
+    background: var(--color-surface);
   }
 }
 
@@ -791,7 +924,7 @@ ui-select > button, ui-date > button {
   padding: 0 var(--space-2) 0 var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
-  background: var(--color-surface);
+  background: var(--color-surface-input);
   color: var(--color-text);
   font: inherit;
   cursor: pointer;
@@ -827,7 +960,7 @@ ui-select > button:disabled, ui-date > button:disabled {
   padding: var(--space-1);
   border: 0;
   border-radius: var(--radius-md);
-  background: var(--color-surface);
+  background: var(--color-surface-popover);
   box-shadow: var(--shadow-popover);
 }
 
@@ -938,9 +1071,10 @@ ui-pager {
   margin: 0;
   overflow-x: auto;
   padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-code-border);
   border-radius: var(--radius-sm);
-  background: var(--color-surface-inverse);
-  color: var(--palette-gray-100);
+  background: var(--color-code-bg);
+  color: var(--color-code-text);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   line-height: 1.7;
@@ -980,13 +1114,19 @@ ui-pager {
 
 
 .btn.btn-active {
-  --btn-bg: var(--color-surface);
+  --btn-bg: var(--color-tab-active);
   --btn-border: var(--color-text-subtle);
+}
+
+:root[data-theme="dark"] .btn-error:not(.btn-soft) {
+  --btn-color: #d94646;
+  --btn-fg: #ffffff;
 }
 
 /* 控件一律使用淡色描边：聚焦只加深边框颜色，不叠加粗轮廓 */
 .input, .textarea, .select {
   --input-color: var(--color-border);
+  background-color: var(--color-surface-input);
   box-shadow: none;
 }
 
@@ -1004,7 +1144,7 @@ ui-pager {
   --input-color: var(--color-border-strong);
 }
 
-:where(.btn, .tab, .checkbox, .toggle, .nav-item, ui-select > button, ui-date > button, .date-day, .copyable):focus-visible {
+:where(.btn, .tab, .theme-option, .checkbox, .toggle, .nav-item, ui-select > button, ui-date > button, .date-day, .copyable):focus-visible {
   outline: 2px solid var(--color-border-strong);
   outline-offset: 1px;
 }
@@ -1032,8 +1172,9 @@ ui-pager {
 }
 
 .tabs-box .tab-active, .tabs-box .tab.tab-active:not(.tab-disabled, [disabled]) {
-  background: var(--color-surface);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+  background: var(--color-tab-active);
+  color: var(--color-text);
+  box-shadow: var(--shadow-tab);
 }
 
 .tabs-border .tab {
@@ -1051,7 +1192,12 @@ ui-pager {
   color: var(--color-success-content);
 }
 
+.tooltip {
+  --tt-bg: var(--color-tooltip-bg);
+}
+
 .tooltip::before {
+  color: var(--color-tooltip-text);
   font-size: var(--text-xs);
   max-width: 280px;
   white-space: normal;
@@ -1063,6 +1209,7 @@ ui-pager {
   max-height: min(720px, calc(100dvh - 160px));
   padding: var(--space-6);
   border-radius: var(--radius-dialog);
+  background: var(--color-surface-popover);
   box-shadow: var(--shadow-dialog);
 }
 
@@ -1175,16 +1322,20 @@ ui-pager {
 .lightbox-next { right: var(--space-4); }
 
 .lightbox .btn {
-  background: rgb(0 0 0 / 50%);
+  background: var(--color-lightbox-btn-bg);
   border: 0;
-  color: var(--color-text-inverse);
+  color: var(--color-lightbox-btn-text);
+}
+
+.lightbox .btn:hover {
+  background: var(--color-lightbox-btn-hover);
 }
 
 .lightbox .chip {
   padding: var(--space-1) var(--space-3);
   border-radius: var(--radius-full);
-  background: rgb(0 0 0 / 50%);
-  color: var(--color-text-inverse);
+  background: var(--color-lightbox-btn-bg);
+  color: var(--color-lightbox-btn-text);
   font-size: var(--text-xs);
 }
 
@@ -1200,9 +1351,10 @@ ui-pager {
 .markdown pre {
   overflow-x: auto;
   padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-code-border);
   border-radius: var(--radius-sm);
-  background: var(--color-surface-inverse);
-  color: var(--palette-gray-100);
+  background: var(--color-code-bg);
+  color: var(--color-code-text);
   font-size: var(--text-xs);
 }
 
@@ -1210,8 +1362,21 @@ ui-pager {
   padding: 1px var(--space-1);
   border-radius: var(--radius-xs);
   background: var(--color-surface-hover);
+  color: var(--color-text);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
+}
+
+.markdown blockquote {
+  margin: 0;
+  padding: var(--space-1) 0 var(--space-1) var(--space-4);
+  border-left: 3px solid var(--color-border-strong);
+  color: var(--color-text-secondary);
+}
+
+.markdown hr {
+  border: 0;
+  border-top: 1px solid var(--color-border);
 }
 
 .markdown a {
@@ -1228,8 +1393,15 @@ ui-pager {
   border: 1px solid var(--color-border);
 }
 
+.markdown th {
+  background: var(--color-surface-muted);
+  font-weight: var(--weight-medium);
+  text-align: left;
+}
+
 /* ---------- 页面专用 ---------- */
 .login {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1237,6 +1409,12 @@ ui-pager {
   gap: var(--space-8);
   min-height: 100%;
   padding: var(--space-8);
+}
+
+.login-theme {
+  position: absolute;
+  top: var(--space-4);
+  right: var(--space-6);
 }
 
 .login-github {
@@ -1367,6 +1545,14 @@ ui-model {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+}
+
+.chat-side-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-1) 0 var(--space-2);
+  border-top: 1px solid var(--color-border);
 }
 
 .chat-item {
@@ -1556,10 +1742,9 @@ ui-model {
   bottom: var(--space-2);
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-sm);
-  background: var(--color-surface-inverse);
-  color: var(--color-text-inverse);
+  background: var(--color-media-badge-bg);
+  color: var(--color-media-badge-text);
   font-size: var(--text-xs);
-  opacity: 0.75;
   pointer-events: none;
 }
 
@@ -1567,7 +1752,7 @@ ui-model {
   content: "";
   position: absolute;
   inset: 0;
-  background: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 0.65) 50%, transparent 70%);
+  background: linear-gradient(100deg, transparent 30%, var(--color-shimmer) 50%, transparent 70%);
   transform: translateX(-100%);
   animation: chat-task-sweep 1.6s ease-in-out infinite;
   pointer-events: none;
@@ -1645,7 +1830,7 @@ ui-model {
   gap: var(--space-2);
   padding: var(--space-3);
   border-radius: var(--radius-xl);
-  background: var(--color-surface);
+  background: var(--color-surface-elevated);
   box-shadow: inset 0 0 0 1px var(--color-border);
 }
 
@@ -1781,7 +1966,7 @@ ui-model {
   width: min(400px, calc(100vw - var(--space-8)));
   padding: var(--space-5);
   border-radius: var(--radius-panel);
-  background: var(--color-surface);
+  background: var(--color-surface-popover);
   box-shadow: var(--shadow-popover);
 }
 
@@ -1917,7 +2102,7 @@ button.nav-item {
 }
 
 .code.copyable:hover {
-  background: var(--color-surface-inverse);
+  background: var(--color-code-bg);
 }
 
 @media (max-width: 1023px) {
@@ -1972,7 +2157,7 @@ button.nav-item {
   position: absolute;
   top: var(--space-2);
   left: var(--space-2);
-  background: var(--color-surface);
+  background: var(--color-surface-input);
 }
 
 .gallery-meta {
@@ -1981,8 +2166,8 @@ button.nav-item {
   bottom: var(--space-2);
   padding: 2px var(--space-2);
   border-radius: var(--radius-sm);
-  background: rgb(0 0 0 / 0.55);
-  color: #fff;
+  background: var(--color-media-badge-bg);
+  color: var(--color-media-badge-text);
   font-size: 11px;
   pointer-events: none;
 }

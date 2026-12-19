@@ -4,6 +4,34 @@ import { EventSourceParserStream } from "eventsource-parser/stream";
 
 /* ---------- 请求与登录态 ---------- */
 const SESSION_KEY = "chatgpt2api_session";
+const THEME_KEY = "chatgpt2api_theme";
+const THEME_MODES = ["system", "light", "dark"];
+const THEME_OPTIONS = [
+  { value: "system", label: "跟随系统", icon: "monitor" },
+  { value: "light", label: "浅色", icon: "sun" },
+  { value: "dark", label: "深色", icon: "moon" },
+];
+const colorSchemeQuery = matchMedia("(prefers-color-scheme: dark)");
+
+function readThemeMode() {
+  try {
+    const stored = localStorage.getItem(THEME_KEY);
+    return THEME_MODES.includes(stored) ? stored : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function applyTheme(mode) {
+  const resolved = mode === "system" ? (colorSchemeQuery.matches ? "dark" : "light") : mode;
+  const root = document.documentElement;
+  root.dataset.theme = resolved;
+  root.dataset.themeMode = mode;
+  root.style.colorScheme = resolved;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", resolved === "dark" ? "#161618" : "#ffffff");
+  return resolved;
+}
 
 const session = {
   get: () => JSON.parse(localStorage.getItem(SESSION_KEY)),
@@ -444,6 +472,9 @@ Alpine.data("overview", () => {
         this.modelPage = 1;
         this.load("calls");
       });
+      this.$watch("$store.theme.resolved", () => {
+        if (this.calls?.summary?.total) this.drawChart();
+      });
     },
 
     destroy() {
@@ -502,8 +533,11 @@ Alpine.data("overview", () => {
     async drawChart() {
       const { default: Chart } = await import("chart.js/auto");
       await this.$nextTick();
+      if (!this.$refs.trend) return;
       const style = getComputedStyle(document.documentElement);
       const token = (name) => style.getPropertyValue(name).trim();
+      const textMuted = token("--color-text-muted");
+      const gridColor = token("--chart-grid");
       const labels = this.calls.trend.map((item) => dayjs(item.time).format(this.period === "24h" ? "HH:mm" : "MM-DD HH:mm"));
       const datasets = [["success", "成功", "--chart-1"], ["failed", "失败", "--chart-2"], ["running", "进行中", "--chart-3"]].map(([key, label, color]) => ({
         label,
@@ -513,25 +547,31 @@ Alpine.data("overview", () => {
         maxBarThickness: 20,
         stack: "calls",
       }));
+      Chart.defaults.font.family = token("--font-sans");
+      Chart.defaults.font.size = 12;
+      Chart.defaults.color = textMuted;
       if (chart) {
         Object.assign(chart.data, { labels, datasets });
+        chart.options.color = textMuted;
+        chart.options.plugins.legend.labels.color = textMuted;
+        chart.options.scales.x.ticks.color = textMuted;
+        chart.options.scales.y.ticks.color = textMuted;
+        chart.options.scales.y.grid.color = gridColor;
         chart.update("none");
         return;
       }
-      Chart.defaults.font.family = token("--font-sans");
-      Chart.defaults.font.size = 12;
-      Chart.defaults.color = token("--color-text-muted");
       chart = new Chart(this.$refs.trend, {
         type: "bar",
         data: { labels, datasets },
         options: {
           maintainAspectRatio: false,
           animation: false,
+          color: textMuted,
           interaction: { mode: "index", intersect: false },
-          plugins: { legend: { position: "bottom", labels: { boxWidth: 8, boxHeight: 8, usePointStyle: true, pointStyle: "rectRounded" } } },
+          plugins: { legend: { position: "bottom", labels: { color: textMuted, boxWidth: 8, boxHeight: 8, usePointStyle: true, pointStyle: "rectRounded" } } },
           scales: {
-            x: { stacked: true, grid: { display: false }, border: { display: false }, ticks: { maxTicksLimit: 8, maxRotation: 0 } },
-            y: { stacked: true, beginAtZero: true, border: { display: false }, grid: { color: token("--chart-grid") }, ticks: { precision: 0 } },
+            x: { stacked: true, grid: { display: false }, border: { display: false }, ticks: { color: textMuted, maxTicksLimit: 8, maxRotation: 0 } },
+            y: { stacked: true, beginAtZero: true, border: { display: false }, grid: { color: gridColor }, ticks: { color: textMuted, precision: 0 } },
           },
         },
       });
@@ -2193,6 +2233,36 @@ Alpine.store("app", {
     this.session = null;
     navigate("/login");
   },
+});
+
+const initialThemeMode = readThemeMode();
+Alpine.store("theme", {
+  mode: initialThemeMode,
+  resolved: applyTheme(initialThemeMode),
+  options: THEME_OPTIONS,
+  set(mode) {
+    if (!THEME_MODES.includes(mode)) return;
+    this.mode = mode;
+    try {
+      localStorage.setItem(THEME_KEY, mode);
+    } catch {}
+    this.resolved = applyTheme(mode);
+  },
+  sync() {
+    this.resolved = applyTheme(this.mode);
+  },
+});
+
+colorSchemeQuery.addEventListener("change", () => {
+  const store = Alpine.store("theme");
+  if (store.mode === "system") store.sync();
+});
+
+addEventListener("storage", (event) => {
+  if (event.key !== THEME_KEY) return;
+  const store = Alpine.store("theme");
+  store.mode = readThemeMode();
+  store.sync();
 });
 
 Alpine.store("toast", { items: [] });
