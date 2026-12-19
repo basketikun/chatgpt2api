@@ -17,18 +17,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/protocol"
 	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
 type AIHandler struct {
-	service *service.AIService
-	logs    *service.LogService
+	service  *service.AIService
+	logs     *service.LogService
+	resolver *localImageResolver
 }
 
-func NewAIHandler(ai *service.AIService, logs *service.LogService) *AIHandler {
-	return &AIHandler{service: ai, logs: logs}
+func NewAIHandler(ai *service.AIService, logs *service.LogService, uploads *service.UploadService, images *service.ImageService, cfg *config.Config) *AIHandler {
+	return &AIHandler{service: ai, logs: logs, resolver: newLocalImageResolver(uploads, images, cfg)}
 }
 func (h *AIHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/images/generations", h.images)
@@ -59,7 +61,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("messages or prompt is required"))
 		return
 	}
-	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {
+	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
@@ -227,7 +229,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 		body["model"] = model
 	}
 	messages := protocol.MessagesFromInput(body["input"], body["instructions"])
-	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {
+	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
@@ -398,7 +400,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 		model = "auto"
 	}
 	messages := protocol.AnthropicMessages(body["messages"], body["system"])
-	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {
+	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
@@ -472,7 +474,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 }
 
 func (h *AIHandler) images(c *gin.Context) {
-	request, err := parseImageRequest(c)
+	request, err := parseImageRequestWithResolver(c, h.resolver)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
@@ -511,6 +513,10 @@ func (h *AIHandler) images(c *gin.Context) {
 }
 
 func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
+	return parseImageRequestWithResolver(c, nil)
+}
+
+func parseImageRequestWithResolver(c *gin.Context, resolver *localImageResolver) (service.ImageRequest, error) {
 	result := service.ImageRequest{Count: 1, Quality: "auto", ResponseFormat: "b64_json", BaseURL: requestBaseURL(c)}
 	if strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/form-data") {
 		if err := c.Request.ParseMultipartForm(0); err != nil {
@@ -564,7 +570,7 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 			}
 			for _, value := range c.Request.MultipartForm.Value[key] {
 				for _, reference := range imageReferences(value) {
-					image, err := decodeImage(c.Request.Context(), reference)
+					image, err := decodeImageForContext(c, reference, resolver)
 					if err != nil {
 						return result, err
 					}
@@ -596,7 +602,7 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 			}
 			for _, value := range c.Request.MultipartForm.Value[key] {
 				for _, reference := range imageReferences(value) {
-					image, err := decodeImage(c.Request.Context(), reference)
+					image, err := decodeImageForContext(c, reference, resolver)
 					if err != nil {
 						return result, err
 					}
@@ -639,7 +645,7 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 	result.Stream, _ = body["stream"].(bool)
 	for _, key := range []string{"images", "image", "image_url"} {
 		for _, reference := range imageReferences(body[key]) {
-			image, err := decodeImage(c.Request.Context(), reference)
+			image, err := decodeImageForContext(c, reference, resolver)
 			if err != nil {
 				return result, err
 			}
@@ -647,7 +653,7 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 		}
 	}
 	for _, reference := range imageReferences(body["mask"]) {
-		image, err := decodeImage(c.Request.Context(), reference)
+		image, err := decodeImageForContext(c, reference, resolver)
 		if err != nil {
 			return result, err
 		}
@@ -800,6 +806,133 @@ var imageFetchClient = &http.Client{Timeout: 30 * time.Second, Transport: &http.
 	return nil
 }}).DialContext, TLSHandshakeTimeout: 10 * time.Second}}
 
+type localImageResolver struct {
+	uploads *service.UploadService
+	images  *service.ImageService
+	config  *config.Config
+}
+
+func newLocalImageResolver(uploads *service.UploadService, images *service.ImageService, cfg *config.Config) *localImageResolver {
+	if uploads == nil && images == nil {
+		return nil
+	}
+	return &localImageResolver{uploads: uploads, images: images, config: cfg}
+}
+
+func (r *localImageResolver) sameHost(c *gin.Context, host string) bool {
+	if host == "" {
+		return false
+	}
+	if c != nil && c.Request != nil && strings.EqualFold(host, c.Request.Host) {
+		return true
+	}
+	if r != nil && r.config != nil && r.config.BaseURL != "" {
+		if parsed, err := url.Parse(r.config.BaseURL); err == nil && parsed.Host != "" && strings.EqualFold(host, parsed.Host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *localImageResolver) resolve(c *gin.Context, reference imageReference) (decodedImage, bool, error) {
+	value := strings.TrimSpace(reference.Value)
+	var imagePath string
+	isRelative := strings.HasPrefix(value, "/")
+	if isRelative {
+		parsed, err := url.Parse(value)
+		if err != nil {
+			return decodedImage{}, true, errors.New("invalid local image URL")
+		}
+		imagePath = parsed.Path
+	} else if strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
+		parsed, err := url.Parse(value)
+		if err != nil || !r.sameHost(c, parsed.Host) {
+			return decodedImage{}, false, nil
+		}
+		imagePath = parsed.Path
+	} else {
+		return decodedImage{}, false, nil
+	}
+
+	if strings.HasPrefix(imagePath, "/api/uploads/") {
+		if r == nil || r.uploads == nil {
+			return decodedImage{}, true, errors.New("参考图服务不可用")
+		}
+		ownerID := optionalOwnerID(c)
+		if ownerID == "" {
+			return decodedImage{}, true, service.ErrUnauthorized
+		}
+		name := strings.TrimPrefix(imagePath, "/api/uploads/")
+		data, mimeType, err := r.uploads.Read(ownerID, name)
+		if err != nil {
+			return decodedImage{}, true, errors.New("参考图不存在或已过期")
+		}
+		filename := reference.Name
+		if filename == "" {
+			filename = name
+		}
+		return decodedImage{Data: data, Name: filename, MIME: mimeType}, true, nil
+	}
+
+	if strings.HasPrefix(imagePath, "/images/") {
+		if r == nil || r.images == nil {
+			if isRelative {
+				return decodedImage{}, true, errors.New("参考图不存在或已过期")
+			}
+			return decodedImage{}, false, nil
+		}
+		rel := strings.TrimPrefix(imagePath, "/images/")
+		ctx := context.Background()
+		if c != nil && c.Request != nil {
+			ctx = c.Request.Context()
+		}
+		data, err := r.images.Bytes(ctx, rel)
+		if err != nil {
+			return decodedImage{}, true, errors.New("参考图不存在或已过期")
+		}
+		mimeType := service.ContentType(rel)
+		if !strings.HasPrefix(mimeType, "image/") {
+			mimeType = http.DetectContentType(data)
+		}
+		filename := reference.Name
+		if filename == "" {
+			filename = path.Base(rel)
+			if filename == "." || filename == "/" || filename == "" {
+				filename = "image" + imageExtension(mimeType)
+			}
+		}
+		return decodedImage{Data: data, Name: filename, MIME: mimeType}, true, nil
+	}
+
+	if isRelative {
+		return decodedImage{}, true, errors.New("unsupported local image URL")
+	}
+	return decodedImage{}, false, nil
+}
+
+func optionalOwnerID(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	if value, ok := c.Get("identity"); ok {
+		if item, ok := value.(service.Identity); ok {
+			return item.ID
+		}
+	}
+	return ""
+}
+
+func decodeImageForContext(c *gin.Context, reference imageReference, resolver *localImageResolver) (decodedImage, error) {
+	if image, handled, err := resolver.resolve(c, reference); handled {
+		return image, err
+	}
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	return decodeImage(ctx, reference)
+}
+
 func decodeImage(ctx context.Context, reference imageReference) (decodedImage, error) {
 	value := reference.Value
 	if strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
@@ -935,7 +1068,7 @@ func openAIToolCalls(calls []protocol.ToolCall) []gin.H {
 	}
 	return result
 }
-func decodeMessageImages(ctx context.Context, messages []map[string]any) error {
+func decodeMessageImages(c *gin.Context, messages []map[string]any, resolver *localImageResolver) error {
 	for _, message := range messages {
 		parts, ok := message["content"].([]any)
 		if !ok {
@@ -969,7 +1102,7 @@ func decodeMessageImages(ctx context.Context, messages []map[string]any) error {
 				continue
 			}
 			name, _ := part["name"].(string)
-			image, err := decodeImage(ctx, imageReference{Value: value, Name: name, MIME: mimeType})
+			image, err := decodeImageForContext(c, imageReference{Value: value, Name: name, MIME: mimeType}, resolver)
 			if err != nil {
 				return err
 			}

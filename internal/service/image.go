@@ -463,6 +463,9 @@ func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool)
 	return map[string]any{"removed": removed, "freed_mb": freed / 1024 / 1024, "target_free_mb": targetMB, "current_free_mb": free + freed/1024/1024, "done": free+freed/1024/1024 >= targetMB, "dry_run": dryRun}, nil
 }
 func (s *ImageService) CleanupExpired(ctx context.Context) error {
+	if s.config == nil || s.config.Image.RetentionDays <= 0 {
+		return nil
+	}
 	if err := os.MkdirAll(s.root, 0755); err != nil {
 		return err
 	}
@@ -494,19 +497,23 @@ func (s *ImageService) CleanupExpired(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if s.repo == nil {
+		return nil
+	}
 	items, err := s.repo.Files(ctx, "image")
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, item := range items {
 		if !imageCreatedBefore(item, cutoffTime) {
 			continue
 		}
 		if _, err := s.Delete(ctx, item.Path); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func imageCreatedBefore(item repository.File, cutoff time.Time) bool {

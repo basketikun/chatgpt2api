@@ -304,8 +304,10 @@
                     <div class="chat-user-images" x-show="parts(message, 'image_url').length">
                       <template x-for="(part, imageIndex) in parts(message, 'image_url')" :key="imageIndex">
                         <figure class="chat-user-image">
-                          <button type="button" class="chat-zoom" @click="lightbox(parts(message, 'image_url').map((item) => ({ src: item.image_url.url })), imageIndex)"><img :src="part.image_url.url" alt="" loading="lazy"></button>
-                          <button type="button" class="btn btn-ghost btn-xs" @click="addToEdit(part.image_url.url, 'image-' + (imageIndex + 1) + '.png')"><ui-icon name="image-plus" class="icon-sm"></ui-icon>加入编辑</button>
+                          <button type="button" class="chat-zoom" x-show="imageSrc(part.image_url.url) && !imageMissing(part.image_url.url)" @click="openMessageImages(message, imageIndex)"><img :src="imageSrc(part.image_url.url) || undefined" alt="" loading="lazy" @error="markImageMissing(part.image_url.url)"></button>
+                          <div class="chat-image-fallback" x-show="!imageSrc(part.image_url.url) && !imageMissing(part.image_url.url)"><span class="loading loading-spinner loading-xs"></span></div>
+                          <div class="chat-image-fallback" x-show="imageMissing(part.image_url.url)"><ui-icon name="image" class="icon-sm text-subtle"></ui-icon><span>图片已过期</span></div>
+                          <button type="button" class="btn btn-ghost btn-xs" x-show="!imageMissing(part.image_url.url)" @click="addToEdit(part.image_url.url, 'image-' + (imageIndex + 1) + '.png')"><ui-icon name="image-plus" class="icon-sm"></ui-icon>加入编辑</button>
                         </figure>
                       </template>
                     </div>
@@ -337,7 +339,7 @@
                         <div class="chat-task">
                           <div class="chat-task-media" :class="{ 'chat-task-loading': part.status === 'running' || part.status === 'queued' }" :style="{ aspectRatio: part.ratio === 'auto' ? '1' : part.ratio.replace(':', ' / ') }">
                             <template x-if="part.status === 'success'">
-                              <button type="button" class="chat-zoom chat-task-image" x-data="{ dim: '', bytes: 0 }" @click="openImage(message, part)"><img :src="part.url" :alt="'结果 ' + part.index" loading="lazy" @load="dim = $el.naturalWidth + '×' + $el.naturalHeight; fetch(part.url).then((response) => response.blob()).then((blob) => bytes = blob.size)"><span class="chat-task-badge num" x-show="dim" x-text="dim + (bytes ? ' · ' + $bytes(bytes) : '')"></span></button>
+                              <button type="button" class="chat-zoom chat-task-image" x-data="{ dim: '', bytes: 0 }" @click="openImage(message, part)"><img :src="part.url" :alt="'结果 ' + part.index" loading="lazy" @load="dim = $el.naturalWidth + '×' + $el.naturalHeight; fetch(part.url).then((response) => response.blob()).then((blob) => bytes = blob.size).catch(() => {})"><span class="chat-task-badge num" x-show="dim" x-text="dim + (bytes ? ' · ' + $bytes(bytes) : '')"></span></button>
                             </template>
                             <template x-if="part.status !== 'success'">
                               <div class="chat-task-state">
@@ -365,7 +367,7 @@
 
                     <div class="chat-tasks" x-show="parts(message, 'image_url').length">
                       <template x-for="(part, imageIndex) in parts(message, 'image_url')" :key="imageIndex">
-                        <button type="button" class="chat-zoom chat-task" @click="lightbox(parts(message, 'image_url').map((item) => ({ src: item.image_url.url })), imageIndex)"><img class="chat-result-image" :src="part.image_url.url" alt="" loading="lazy"></button>
+                        <button type="button" class="chat-zoom chat-task" x-show="imageSrc(part.image_url.url) && !imageMissing(part.image_url.url)" @click="openMessageImages(message, imageIndex)"><img class="chat-result-image" :src="imageSrc(part.image_url.url) || undefined" alt="" loading="lazy" @error="markImageMissing(part.image_url.url)"></button>
                       </template>
                     </div>
 
@@ -398,12 +400,12 @@
                 </label>
                 <template x-for="image in images" :key="image.id">
                 <div class="composer-chip">
-                  <img :src="image.url" :alt="image.name">
+                  <img :src="imageSrc(image.url) || undefined" :alt="image.name">
                   <button type="button" :aria-label="'移除 ' + image.name" @click="images = images.filter((item) => item.id !== image.id)"><ui-icon name="x" class="icon-sm"></ui-icon></button>
                 </div>
                 </template>
               </div>
-              <span class="text-xs text-muted">参考素材 <span class="num" x-text="images.length"></span> 个</span>
+              <span class="text-xs text-muted">参考素材 <span class="num" x-text="images.length"></span> 个<span x-show="uploading > 0" x-cloak> · 上传中…</span></span>
             </div>
 
             <template x-if="type === 'transcription'">

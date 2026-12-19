@@ -84,6 +84,14 @@ const readDataUrl = (file) => new Promise((resolve, reject) => {
   reader.readAsDataURL(file);
 });
 
+const isUploadUrl = (url) => typeof url === "string" && url.startsWith("/api/uploads/");
+
+async function uploadImage(file) {
+  const form = new FormData();
+  form.append("file", file, file.name || "image.png");
+  return api("/api/uploads", { method: "POST", body: form });
+}
+
 async function urlToFile(url, name) {
   const blob = await (await fetch(url)).blob();
   return new File([blob], name, { type: blob.type });
@@ -538,7 +546,6 @@ const running = (part) => part.status === "queued" || part.status === "running";
 const imagePart = (task, index, total, ratio) => ({ type: "image_task", task_id: String(task.id), index, total, ratio, status: task.status, progress: task.progress, elapsed_seconds: task.elapsed_seconds, duration_ms: task.duration_ms, url: task.results[0]?.url, error: task.error });
 const userContent = (text, images) => images.length ? [...(text ? [{ type: "text", text }] : []), ...images.map((image) => ({ type: "image_url", image_url: { url: image.url } }))] : text;
 const sizeOf = (settings) => settings.ratio === "auto" ? "auto" : ratios.find(([value]) => value === settings.ratio).slice(1, 3).join("x");
-const fromUrl = async (url, name) => ({ id: uid(), name, url, file: await urlToFile(url, name) });
 
 /** 创作模式：每个模式对应的记录类型，第一个为默认类型。 */
 const creationModes = [
@@ -550,7 +557,8 @@ const recordIcons = { chat: "message-circle", image: "image", speech: "audio-lin
 
 Alpine.data("chat", () => {
   const retrying = new Set();
-  let followed, recorder;
+  const pendingPreviews = new Map();
+  let followed, recorder, selectionSeq = 0;
 
   return {
     modes: creationModes,
@@ -588,6 +596,9 @@ Alpine.data("chat", () => {
     settings: { ratio: "1:1", count: 1 },
     input: "",
     images: [],
+    uploading: 0,
+    previews: {},
+    missingImages: {},
     loading: false,
     error: "",
     sideOpen: false,
@@ -607,6 +618,7 @@ Alpine.data("chat", () => {
     destroy() {
       this.gone = true;
       recorder?.stream.getTracks().forEach((track) => track.stop());
+      Object.values(this.previews).forEach((url) => URL.revokeObjectURL(url));
     },
 
     async loadQuota() {
@@ -631,7 +643,7 @@ Alpine.data("chat", () => {
     },
 
     get canSend() {
-      if (this.loading) return false;
+      if (this.loading || this.uploading > 0) return false;
       if (this.mode === "chat") return this.input || this.images.length;
       if (this.type === "transcription") return Boolean(this.audio);
       return this.input;
@@ -659,18 +671,23 @@ Alpine.data("chat", () => {
     },
 
     async select(id) {
+      const seq = ++selectionSeq;
       try {
-        this.loaded[id] = await api(`/api/conversations/${id}`);
+        const conversation = await api(`/api/conversations/${id}`);
+        if (this.gone || seq !== selectionSeq) return;
+        this.loaded[id] = conversation;
         this.activeId = id;
         this.error = "";
         this.sideOpen = false;
         this.poll(id);
       } catch (error) {
+        if (seq !== selectionSeq) return;
         this.error = error.message;
       }
     },
 
     newRecord() {
+      selectionSeq++;
       this.activeId = null;
       this.error = "";
       this.sideOpen = false;
@@ -681,7 +698,11 @@ Alpine.data("chat", () => {
       try {
         await api(`/api/conversations/${item.id}`, { method: "DELETE" });
         this.list = this.list.filter((entry) => entry.id !== item.id);
-        if (this.activeId === item.id) this.activeId = null;
+        delete this.loaded[item.id];
+        if (this.activeId === item.id) {
+          selectionSeq++;
+          this.activeId = null;
+        }
       } catch (error) {
         toast(error.message);
       }
@@ -691,7 +712,9 @@ Alpine.data("chat", () => {
       if (!await confirmDialog({ title: "清空记录", text: "删除全部创作记录，此操作无法撤销。", ok: "全部删除" })) return;
       try {
         await api("/api/conversations", { method: "DELETE" });
+        selectionSeq++;
         this.list = [];
+        this.loaded = {};
         this.activeId = null;
         this.sideOpen = false;
       } catch (error) {
@@ -701,6 +724,7 @@ Alpine.data("chat", () => {
 
     /** 更新本地记录并同步保存。 */
     async save(id, changes) {
+      if (!this.loaded[id]) return;
       Object.assign(this.loaded[id], changes);
       await api(`/api/conversations/${id}`, { method: "PATCH", body: changes });
     },
@@ -714,23 +738,90 @@ Alpine.data("chat", () => {
         return { id: this.activeId, messages, turn };
       }
       const created = await api("/api/conversations", { method: "POST", body: { title: title.slice(0, 30), type, model, messages: turn, extra } });
+      selectionSeq++;
       this.loaded[created.id] = created;
       this.list.unshift({ id: created.id, title: created.title, type });
       this.activeId = created.id;
       return { id: created.id, messages: turn, turn };
     },
 
+    rememberPreview(url, blob) {
+      if (!isUploadUrl(url)) return url;
+      if (this.previews[url]) return this.previews[url];
+      const objectUrl = URL.createObjectURL(blob);
+      this.previews[url] = objectUrl;
+      delete this.missingImages[url];
+      return objectUrl;
+    },
+
+    loadPreview(url) {
+      if (!isUploadUrl(url)) return Promise.resolve(url);
+      if (this.previews[url]) return Promise.resolve(this.previews[url]);
+      if (this.missingImages[url]) return Promise.resolve("");
+      if (pendingPreviews.has(url)) return pendingPreviews.get(url);
+      const task = api.blob(url)
+        .then((blob) => this.gone ? "" : this.rememberPreview(url, blob))
+        .catch(() => {
+          if (!this.gone) this.missingImages[url] = true;
+          return "";
+        })
+        .finally(() => pendingPreviews.delete(url));
+      pendingPreviews.set(url, task);
+      return task;
+    },
+
+    imageSrc(url) {
+      if (!url) return "";
+      if (!isUploadUrl(url)) return url;
+      if (this.previews[url]) return this.previews[url];
+      if (!this.missingImages[url]) this.loadPreview(url);
+      return "";
+    },
+
+    imageMissing(url) {
+      return Boolean(url && this.missingImages[url]);
+    },
+
+    markImageMissing(url) {
+      if (url) this.missingImages[url] = true;
+    },
+
+    async normalizeReference(url, name) {
+      const filename = name || "image.png";
+      if (!url) throw new Error("参考图地址为空");
+      if (url.startsWith("data:")) {
+        const file = await urlToFile(url, filename);
+        const uploaded = await uploadImage(file);
+        this.rememberPreview(uploaded.url, file);
+        return { id: uid(), name: filename, url: uploaded.url };
+      }
+      if (isUploadUrl(url)) {
+        const preview = await this.loadPreview(url);
+        if (!preview) throw new Error("参考图已过期或不存在");
+        return { id: uid(), name: filename, url };
+      }
+      return { id: uid(), name: filename, url };
+    },
+
     async addImages(files) {
+      const picked = [...files];
+      if (!picked.length) return;
       this.error = "";
+      this.uploading++;
       try {
-        const images = await Promise.all([...files].map(async (file) => {
-          if (!file.type.startsWith("image/")) throw new Error(`${file.name} 不是图片文件`);
-          if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name} 超过 10MB`);
-          return { id: uid(), name: file.name, url: await readDataUrl(file), file };
+        const images = await Promise.all(picked.map(async (file) => {
+          const filename = file.name || "image.png";
+          if (!file.type.startsWith("image/")) throw new Error(`${filename} 不是图片文件`);
+          if (file.size > 10 * 1024 * 1024) throw new Error(`${filename} 超过 10MB`);
+          const uploaded = await uploadImage(file);
+          this.rememberPreview(uploaded.url, file);
+          return { id: uid(), name: filename, url: uploaded.url };
         }));
         this.images.push(...images);
       } catch (error) {
         this.error = error.message;
+      } finally {
+        this.uploading--;
       }
     },
 
@@ -761,12 +852,12 @@ Alpine.data("chat", () => {
         await api.stream("/v1/responses", { ...body, input: turn }, (event) => {
           if (event.type !== "response.output_text.delta") return;
           output += event.delta;
-          this.loaded[id].messages = [...base, { role: "assistant", content: output }];
+          if (this.loaded[id]) this.loaded[id].messages = [...base, { role: "assistant", content: output }];
         });
         await this.save(id, { messages: [...base, { role: "assistant", content: output }] });
       } catch (error) {
         this.error = error.message;
-        if (id && !output) await this.save(id, { messages: [...base, { role: "assistant", content: error.message }] });
+        if (id && !output) await this.save(id, { messages: [...base, { role: "assistant", content: error.message }] }).catch(() => {});
       } finally {
         this.loading = false;
       }
@@ -843,15 +934,18 @@ Alpine.data("chat", () => {
 
     async submitImage(prompt, model, settings, refs, historyId, turnId) {
       if (!refs.length) return api("/api/tasks/image-generation", { method: "POST", body: { prompt, history_id: historyId, turn_id: turnId, model, size: sizeOf(settings), n: 1 } });
-      const form = new FormData();
-      refs.forEach((image) => form.append("image", image.file));
-      form.append("prompt", prompt);
-      if (historyId) form.append("history_id", historyId);
-      if (turnId) form.append("turn_id", turnId);
-      form.append("model", model);
-      form.append("size", sizeOf(settings));
-      form.append("n", 1);
-      return api("/api/tasks/image-edit", { method: "POST", body: form });
+      return api("/api/tasks/image-edit", {
+        method: "POST",
+        body: {
+          prompt,
+          ...(historyId && { history_id: historyId }),
+          ...(turnId && { turn_id: turnId }),
+          model,
+          size: sizeOf(settings),
+          n: 1,
+          images: refs.map((image) => ({ url: image.url, filename: image.name })),
+        },
+      });
     },
 
     async runImageTurn(prompt, model, settings, refs) {
@@ -873,7 +967,7 @@ Alpine.data("chat", () => {
         await this.poll(id);
       } catch (error) {
         this.error = error.message;
-        if (id) await this.save(id, { messages: [...base, assistant(parts.length ? parts.map((part) => running(part) ? { ...part, status: "error", error: error.message } : part) : `生成失败：${error.message}`)] });
+        if (id) await this.save(id, { messages: [...base, assistant(parts.length ? parts.map((part) => running(part) ? { ...part, status: "error", error: error.message } : part) : `生成失败：${error.message}`)] }).catch(() => {});
       } finally {
         this.loading = false;
       }
@@ -884,12 +978,13 @@ Alpine.data("chat", () => {
       if (this.polling.has(id)) return;
       this.polling.add(id);
       try {
-        while (!this.gone) {
+        while (!this.gone && this.loaded[id]) {
           const ids = this.loaded[id].messages.flatMap((message) => this.parts(message, "image_task")).filter(running).map((part) => part.task_id);
           if (!ids.length) break;
           await sleep(2000);
-          if (this.gone) break;
+          if (this.gone || !this.loaded[id]) break;
           const found = new Map((await api(`/api/tasks?ids=${ids}`)).items.map((task) => [String(task.id), task]));
+          if (this.gone || !this.loaded[id]) break;
           const messages = this.loaded[id].messages.map((message) => this.parts(message, "image_task").some((part) => found.has(part.task_id)) ? { ...message, content: message.content.map((part) => found.has(part.task_id) ? imagePart(found.get(part.task_id), part.index, part.total, part.ratio) : part) } : message);
           await this.save(id, { messages });
         }
@@ -907,15 +1002,18 @@ Alpine.data("chat", () => {
       const id = this.activeId;
       this.loading = true;
       this.error = "";
-      const replace = (taskId, part) => this.save(id, { messages: this.loaded[id].messages.map((message, index) => index === messageIndex ? { ...message, content: message.content.map((item) => item.task_id === taskId ? part : item) } : message) });
+      const replace = (taskId, part) => this.loaded[id] && this.save(id, { messages: this.loaded[id].messages.map((message, index) => index === messageIndex ? { ...message, content: message.content.map((item) => item.task_id === taskId ? part : item) } : message) });
       try {
         const previous = (await api(`/api/tasks?ids=${failed.task_id}`)).items[0];
-        const refs = await Promise.all(turn.references.map((ref) => fromUrl(ref.url, ref.name)));
-        let part = imagePart(await this.submitImage(turn.prompt, turn.model, turn.settings, refs, previous.history_id || previous.id, previous.turn_id || previous.id), failed.index, failed.total, failed.ratio);
+        const refs = turn.references || [];
+        let part = imagePart(await this.submitImage(turn.prompt, turn.model, turn.settings, refs, previous?.history_id || previous?.id, previous?.turn_id || previous?.id), failed.index, failed.total, failed.ratio);
         await replace(failed.task_id, part);
-        while (running(part)) {
+        while (running(part) && !this.gone && this.loaded[id]) {
           await sleep(2000);
-          const next = imagePart((await api(`/api/tasks?ids=${part.task_id}`)).items[0], failed.index, failed.total, failed.ratio);
+          if (this.gone || !this.loaded[id]) break;
+          const task = (await api(`/api/tasks?ids=${part.task_id}`)).items[0];
+          if (!task) break;
+          const next = imagePart(task, failed.index, failed.total, failed.ratio);
           await replace(part.task_id, next);
           part = next;
         }
@@ -930,28 +1028,57 @@ Alpine.data("chat", () => {
 
     /** 把图片记录的提示词、参考图和设置放回输入框。 */
     async reuseTurn(turn) {
+      this.error = "";
+      this.setMode("image");
+      this.input = turn.prompt;
+      this.model = turn.model;
+      this.settings = { ...turn.settings };
+      const refs = turn.references || [];
+      if (!refs.length) {
+        this.images = [];
+        return;
+      }
+      this.uploading++;
       try {
-        this.setMode("image");
-        this.images = await Promise.all(turn.references.map((ref) => fromUrl(ref.url, ref.name)));
-        this.input = turn.prompt;
-        this.model = turn.model;
-        this.settings = { ...turn.settings };
-      } catch (error) {
-        this.error = error.message;
+        const results = await Promise.allSettled(refs.map((ref) => this.normalizeReference(ref.url, ref.name)));
+        this.images = results.filter((item) => item.status === "fulfilled").map((item) => item.value);
+        const failed = results.filter((item) => item.status === "rejected");
+        if (failed.length) {
+          this.error = failed.length === refs.length ? failed[0].reason.message : "部分参考图已过期或无法读取，已跳过";
+        }
+      } finally {
+        this.uploading--;
       }
     },
 
     async addToEdit(url, name, turn) {
+      this.error = "";
+      if (this.mode === "voice" || turn) this.setMode("image");
+      if (turn) {
+        this.model = turn.model;
+        this.settings = { ...turn.settings };
+      }
+      this.uploading++;
       try {
-        if (this.mode === "voice" || turn) this.setMode("image");
-        this.images.push(await fromUrl(url, name));
-        if (turn) {
-          this.model = turn.model;
-          this.settings = { ...turn.settings };
-        }
+        this.images.push(await this.normalizeReference(url, name));
       } catch (error) {
         this.error = error.message;
+      } finally {
+        this.uploading--;
       }
+    },
+
+    openMessageImages(message, imageIndex) {
+      const parts = this.parts(message, "image_url");
+      const target = parts[imageIndex]?.image_url?.url;
+      const items = parts
+        .map((item) => item.image_url?.url)
+        .filter((url) => url && !this.imageMissing(url))
+        .map((url) => ({ url, src: this.imageSrc(url) }))
+        .filter((item) => item.src);
+      if (!items.length) return;
+      const targetIndex = Math.max(0, items.findIndex((item) => item.url === target));
+      lightbox(items.map(({ src }) => ({ src })), targetIndex);
     },
 
     setRatio(ratio) {
@@ -1738,7 +1865,7 @@ Alpine.data("settings", () => ({
   egressModes: [["direct", "直连"], ["single_proxy", "单代理 / WARP"]],
   clearanceModes: [["none", "不启用"], ["manual", "手动 Cookie"], ["flaresolverr", "FlareSolverr"]],
   imageNumbers: [
-    { key: "image_retention_days", label: "图片保存时长", desc: "超过该天数的本机和 WebDAV 图片会自动清理。", unit: "天" },
+    { key: "image_retention_days", label: "图片保存时长", desc: "超过该天数的本机、WebDAV 及上传参考图会自动清理。", unit: "天" },
     { key: "image_poll_timeout_secs", label: "图片轮询超时", desc: "等待单次图片生成结果的最长时间。", unit: "秒" },
     { key: "image_account_concurrency", label: "单账号图片并发", desc: "同一账号同时进行的图片任务数量上限。", unit: "个" },
     { key: "image_account_retries", label: "失败换号重试", desc: "生图失败（内容违规除外）时更换账号重试的次数，0 为不重试。", unit: "次" },

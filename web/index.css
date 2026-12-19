@@ -1510,6 +1510,20 @@ ui-model {
   object-fit: contain;
 }
 
+.chat-image-fallback {
+  display: grid;
+  place-items: center;
+  gap: var(--space-1);
+  width: 96px;
+  height: 96px;
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
 .chat-zoom {
   display: block;
   padding: 0;
