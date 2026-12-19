@@ -795,6 +795,7 @@ func imageReferences(value any) []imageReference {
 	}
 	return nil
 }
+
 // 图片地址只允许访问公网，拨号时校验解析后的真实地址，重定向和域名解析到内网同样会被拒绝
 var imageFetchClient = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 10 * time.Second, Control: func(network string, address string, conn syscall.RawConn) error {
 	host, _, _ := net.SplitHostPort(address)
@@ -1197,6 +1198,7 @@ func imageModalityRequested(value any) bool {
 
 func writeImageError(c *gin.Context, err error) {
 	status, errorType, code, param := http.StatusBadGateway, "server_error", "upstream_error", any(nil)
+	retryAfter := 0
 	var imageErr *service.ImageError
 	if errors.As(err, &imageErr) {
 		if imageErr.Status != 0 {
@@ -1209,13 +1211,23 @@ func writeImageError(c *gin.Context, err error) {
 			code = imageErr.Code
 		}
 		param = imageErr.Param
+		retryAfter = imageErr.RetryAfter
+	}
+	if retryAfter > 0 {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
 	}
 	message := err.Error()
 	lower := strings.ToLower(message)
 	if code == "upstream_prepare_rejected" {
 		message = "The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later."
 	} else if strings.Contains(lower, "backend-api/") || strings.Contains(lower, "status=") || strings.Contains(lower, "body=") || strings.Contains(lower, "chatgpt.com") || strings.Contains(lower, "upstreamhttperror") {
-		message = "The image generation request failed. Please try again later."
+		if code == "insufficient_quota" {
+			message = "no available image quota"
+		} else if code == "rate_limit_exceeded" {
+			message = "The upstream image service is rate limited. Please retry later."
+		} else {
+			message = "The image generation request failed. Please try again later."
+		}
 	}
 	c.JSON(status, gin.H{"error": gin.H{"message": message, "type": errorType, "param": param, "code": code}})
 }

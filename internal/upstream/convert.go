@@ -211,6 +211,9 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 	if err := scanner.Err(); err != nil {
 		return conversationID, messageID, err
 	}
+	if current == "" && upstreamError != "" {
+		return conversationID, messageID, fmt.Errorf("ChatGPT SSE upstream error: conversation_id=%s, events=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, upstreamError)
+	}
 	if current == "" && requireText {
 		return conversationID, messageID, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
 	}

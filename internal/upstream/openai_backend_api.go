@@ -104,6 +104,66 @@ func (u *OpenAIBackendAPI) Me(ctx context.Context) (string, error) {
 	return result.Email, err
 }
 
+// AccountPlan 查询 /backend-api/accounts/check/v4-2023-04-27 获取真实订阅类型与 account_id。
+func (u *OpenAIBackendAPI) AccountPlan(ctx context.Context) (string, string, error) {
+	response, err := u.request(ctx, http.MethodGet, "/backend-api/accounts/check/v4-2023-04-27", nil, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer response.Body.Close()
+	var payload struct {
+		Accounts map[string]struct {
+			Account struct {
+				AccountID string `json:"account_id"`
+				PlanType  string `json:"plan_type"`
+			} `json:"account"`
+			Entitlement struct {
+				HasActiveSubscription bool `json:"has_active_subscription"`
+			} `json:"entitlement"`
+		} `json:"accounts"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+		return "", "", err
+	}
+	pick := func(key string) (string, string, bool) {
+		entry, ok := payload.Accounts[key]
+		if !ok {
+			return "", "", false
+		}
+		plan := strings.ToLower(strings.TrimSpace(entry.Account.PlanType))
+		if plan == "" {
+			return "", "", false
+		}
+		return plan, strings.TrimSpace(entry.Account.AccountID), true
+	}
+	if u.accountID != "" {
+		if plan, id, ok := pick(u.accountID); ok {
+			return plan, id, nil
+		}
+	}
+	if plan, id, ok := pick("default"); ok {
+		return plan, id, nil
+	}
+	keys := make([]string, 0, len(payload.Accounts))
+	for k := range payload.Accounts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		entry := payload.Accounts[k]
+		plan := strings.ToLower(strings.TrimSpace(entry.Account.PlanType))
+		if plan != "" && plan != "free" && entry.Entitlement.HasActiveSubscription {
+			return plan, strings.TrimSpace(entry.Account.AccountID), nil
+		}
+	}
+	for _, k := range keys {
+		if plan, id, ok := pick(k); ok {
+			return plan, id, nil
+		}
+	}
+	return "", "", errors.New("上游未返回有效账号套餐信息")
+}
+
 func (u *OpenAIBackendAPI) QuotaInfo(ctx context.Context) (int, string, error) {
 	payload := map[string]any{"gizmo_id": nil, "requested_default_model": nil, "conversation_id": nil, "conversation_origin": nil, "system_hints": nil, "timezone": "Asia/Shanghai", "timezone_offset_min": -480}
 	response, err := u.request(ctx, http.MethodPost, "/backend-api/conversation/init", payload, nil)
@@ -114,7 +174,7 @@ func (u *OpenAIBackendAPI) QuotaInfo(ctx context.Context) (int, string, error) {
 	var result struct {
 		Limits []struct {
 			Feature    string `json:"feature_name"`
-			Remaining  int    `json:"remaining"`
+			Remaining  *int   `json:"remaining"`
 			ResetAfter string `json:"reset_after"`
 		} `json:"limits_progress"`
 	}
@@ -122,11 +182,11 @@ func (u *OpenAIBackendAPI) QuotaInfo(ctx context.Context) (int, string, error) {
 		return 0, "", err
 	}
 	for _, limit := range result.Limits {
-		if limit.Feature == "image_gen" {
-			return limit.Remaining, limit.ResetAfter, nil
+		if limit.Feature == "image_gen" && limit.Remaining != nil && *limit.Remaining >= 0 {
+			return *limit.Remaining, limit.ResetAfter, nil
 		}
 	}
-	return 0, "", nil
+	return 0, "", errors.New("上游未返回有效图片额度")
 }
 
 func (u *OpenAIBackendAPI) StartConversation(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, delta func(string) error, createdCallbacks ...func(string) error) (string, error) {

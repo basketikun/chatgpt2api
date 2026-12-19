@@ -478,7 +478,7 @@
                         </div>
                       </div>
                     </div>
-                    <span class="row row-xs text-xs text-muted tooltip" data-tip="可用账号的剩余生图额度" x-show="$store.app.admin"><ui-icon name="coins" class="icon-sm"></ui-icon>剩余 <span class="num" x-text="quota === null ? '—' : $num(quota)"></span></span>
+                    <span class="row row-xs text-xs text-muted tooltip" data-tip="全池今日成功生图数（动态冷却按上游反馈自动管理）" x-show="$store.app.admin"><ui-icon name="coins" class="icon-sm"></ui-icon><span x-text="quotaLabel"></span></span>
                   </div>
                 </template>
 
@@ -561,7 +561,7 @@
                   </ui-select>
                   <ui-select x-model="status">
                     <option value="">全部状态</option>
-                    <template x-for="item in Object.keys(statuses)" :key="item"><option :value="item" x-text="item"></option></template>
+                    <template x-for="item in filterStatuses" :key="item"><option :value="item" x-text="item"></option></template>
                   </ui-select>
                 </div>
                 <div class="row" x-show="selected.length">
@@ -576,7 +576,7 @@
                   <thead>
                     <tr>
                       <th class="col-check"><input type="checkbox" class="checkbox checkbox-sm" aria-label="全选当前页" :checked="allSelected" @change="selected = $event.target.checked ? items.map((item) => item.access_token) : []"></th>
-                      <th>邮箱</th><th class="text-center">类型</th><th class="text-center">线路</th><th class="text-center">状态</th><th class="text-center">额度</th>
+                      <th>邮箱</th><th class="text-center">类型</th><th class="text-center">线路</th><th class="text-center">状态</th><th class="text-center">今日生图 / 冷却</th>
                       <th class="text-center"><span class="row row-xs row-center">调用<span class="tooltip tooltip-bottom field-help" data-tip="进行中 / 成功 / 失败；空闲时进行中持续大于 0 说明有任务未正常结束"><ui-icon name="info" class="icon-sm"></ui-icon></span></span></th>
                       <th class="text-center">创建时间</th>
                       <th class="col-actions">操作</th>
@@ -589,13 +589,14 @@
                         <td class="text-strong" x-text="item.email || '—'"></td>
                         <td class="text-center"><span class="badge badge-sm badge-soft badge-info" x-text="item.type"></span></td>
                         <td class="text-center"><span class="row row-xs row-center"><span class="badge badge-sm badge-soft" x-show="item.is_codex">Codex</span><span class="badge badge-sm badge-soft">Web</span></span></td>
-                        <td class="text-center"><span class="badge badge-sm badge-soft" :class="statuses[item.status]" x-text="item.status"></span></td>
-                        <td class="text-center nowrap"><span class="num" x-text="$num(Math.max(0, item.remaining))"></span> <span class="text-xs text-muted tooltip" :data-tip="$time(item.reset_after)" x-text="resetText(item.reset_after)"></span></td>
+                        <td class="text-center"><span class="badge badge-sm badge-soft" :class="[statuses[item.effective_status || item.status] || 'badge-neutral', item.cooldown_reason ? 'tooltip' : '']" :data-tip="item.cooldown_reason || ''" x-text="item.effective_status || item.status"></span></td>
+                        <td class="text-center nowrap"><span class="num" x-text="dailyText(item)"></span> <span class="text-xs text-muted tooltip" x-show="cooldownText(item)" :data-tip="cooldownTip(item)" x-text="cooldownText(item)"></span></td>
                         <td class="text-center num nowrap"><span :class="item.image_inflight ? 'text-warning text-strong' : 'text-subtle'" x-text="item.image_inflight"></span> / <span x-text="$num(item.success)"></span> / <span x-text="$num(item.fail)"></span></td>
                         <td class="text-center num text-muted nowrap" x-text="$time(item.created_at)"></td>
                         <td class="col-actions">
                           <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="详情" aria-label="详情" @click="detail = item; detailTab = 'info'"><ui-icon name="eye" class="icon-sm"></ui-icon></button>
-                          <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="刷新额度" aria-label="刷新额度" :disabled="busy === 'quota' || busy === item.access_token" @click="refreshQuota(item)"><ui-icon name="refresh-cw" class="icon-sm" :class="{ spin: busy === item.access_token }"></ui-icon></button>
+                          <button type="button" class="btn btn-ghost btn-sm btn-square tooltip text-warning" data-tip="解除冷却" aria-label="解除冷却" x-show="hasCooldown(item)" :disabled="busy === item.access_token" @click="clearCooldown(item)"><ui-icon name="rotate-ccw" class="icon-sm"></ui-icon></button>
+                          <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="刷新状态与套餐" aria-label="刷新状态与套餐" :disabled="busy === 'quota' || busy === item.access_token" @click="refreshQuota(item)"><ui-icon name="refresh-cw" class="icon-sm" :class="{ spin: busy === item.access_token }"></ui-icon></button>
                           <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="编辑" aria-label="编辑" @click="openEdit(item)"><ui-icon name="pencil" class="icon-sm"></ui-icon></button>
                           <button type="button" class="btn btn-ghost btn-sm btn-square tooltip text-danger" data-tip="删除" aria-label="删除" @click="remove([item.access_token], '删除这个账号')"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
                         </td>
@@ -700,11 +701,13 @@
                 <dt>账号 ID</dt><dd><span class="mono copyable" x-show="detail.account_id" x-text="detail.account_id" @click="$copy(detail.account_id)"></span><span x-show="!detail.account_id">—</span></dd>
                 <dt>类型</dt><dd><span class="badge badge-sm badge-soft badge-info" x-text="detail.type"></span></dd>
                 <dt>线路</dt><dd class="row row-xs"><span class="badge badge-sm badge-soft" x-show="detail.is_codex">Codex</span><span class="badge badge-sm badge-soft">Web</span></dd>
-                <dt>状态</dt><dd><span class="badge badge-sm badge-soft" :class="statuses[detail.status]" x-text="detail.status"></span></dd>
+                <dt>状态</dt><dd class="row row-xs"><span class="badge badge-sm badge-soft" :class="statuses[detail.effective_status || detail.status] || 'badge-neutral'" x-text="detail.effective_status || detail.status"></span><button type="button" class="btn btn-xs btn-warning btn-soft" x-show="hasCooldown(detail)" :disabled="busy === detail.access_token" @click="clearCooldown(detail)">解除冷却</button></dd>
                 <dt>账号代理</dt><dd x-text="detail.proxy || '使用全局代理'"></dd>
-                <dt>额度</dt><dd class="num" x-text="`剩余 ${Math.max(0, detail.remaining)} / 总计 ${Math.max(0, detail.quota)}`"></dd>
+                <dt>今日生图</dt><dd class="num" x-text="dailyText(detail)"></dd>
                 <dt>调用</dt><dd class="num" x-text="`成功 ${detail.success} · 失败 ${detail.fail} · 进行中 ${detail.image_inflight}`"></dd>
-                <dt>恢复时间</dt><dd class="num" x-text="$time(detail.reset_after)"></dd>
+                <dt>生图冷却截止</dt><dd class="num" x-text="detail.image_cooldown_until ? `${$time(detail.image_cooldown_until)} (${resetText(detail.image_cooldown_until)})` : '—'"></dd>
+                <dt>上传冷却截止</dt><dd class="num" x-text="detail.upload_cooldown_until ? `${$time(detail.upload_cooldown_until)} (${resetText(detail.upload_cooldown_until)})` : '—'"></dd>
+                <dt>冷却原因</dt><dd x-text="detail.cooldown_reason || '—'"></dd>
                 <dt>最后使用</dt><dd class="num" x-text="$time(detail.last_used_at)"></dd>
                 <dt>最后刷新</dt><dd class="num" x-text="$time(detail.last_refresh_at)"></dd>
                 <dt>创建时间</dt><dd class="num" x-text="$time(detail.created_at)"></dd>
@@ -728,7 +731,7 @@
           <div class="field">
             <span class="field-label">状态</span>
             <ui-select class="block" x-model="edit.status">
-              <template x-for="item in Object.keys(statuses)" :key="item"><option :value="item" x-text="item"></option></template>
+              <template x-for="item in editStatuses" :key="item"><option :value="item" x-text="item"></option></template>
             </ui-select>
           </div>
           <div class="field">

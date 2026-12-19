@@ -3,39 +3,89 @@ package repository
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"gorm.io/gorm"
 )
 
 type Account struct {
-	ID            int64   `gorm:"primaryKey"`
-	AccessToken   string  `gorm:"type:text;not null"`
-	RefreshToken  string  `gorm:"type:text;not null"`
-	IDToken       string  `gorm:"type:text;not null"`
-	Email         *string `gorm:"size:255;uniqueIndex"`
-	UserID        *string `gorm:"size:255"`
-	AccountID     string  `gorm:"size:255;not null"`
-	Type          string  `gorm:"size:32;not null;default:free"`
-	IsCodex       bool    `gorm:"not null;default:false"`
-	Status        string  `gorm:"size:32;not null;default:正常"`
-	Quota         int     `gorm:"not null;default:0"`
-	Proxy         string  `gorm:"type:text;not null"`
-	Remaining     int     `gorm:"not null;default:0"`
-	ResetAfter    *string `gorm:"size:64"`
-	Success       int     `gorm:"not null;default:0"`
-	Fail          int     `gorm:"not null;default:0"`
-	LastUsedAt    *string `gorm:"size:32"`
-	LastRefreshAt *string `gorm:"size:32"`
-	LastError     *string `gorm:"type:text"`
-	CreatedAt     string  `gorm:"size:32;not null"`
-	ImageInflight int     `gorm:"not null;default:0"`
+	ID                   int64   `gorm:"primaryKey"`
+	AccessToken          string  `gorm:"type:text;not null"`
+	RefreshToken         string  `gorm:"type:text;not null"`
+	IDToken              string  `gorm:"type:text;not null"`
+	Email                *string `gorm:"size:255;uniqueIndex"`
+	UserID               *string `gorm:"size:255"`
+	AccountID            string  `gorm:"size:255;not null"`
+	Type                 string  `gorm:"size:32;not null;default:free"`
+	IsCodex              bool    `gorm:"not null;default:false"`
+	Status               string  `gorm:"size:32;not null;default:正常"`
+	Quota                int     `gorm:"not null;default:0"`
+	Proxy                string  `gorm:"type:text;not null"`
+	Remaining            int     `gorm:"not null;default:0"`
+	ResetAfter           *string `gorm:"size:64"`
+	Success              int     `gorm:"not null;default:0"`
+	Fail                 int     `gorm:"not null;default:0"`
+	LastUsedAt           *string `gorm:"size:32"`
+	LastRefreshAt        *string `gorm:"size:32"`
+	LastError            *string `gorm:"type:text"`
+	CreatedAt            string  `gorm:"size:32;not null"`
+	ImageInflight        int     `gorm:"not null;default:0"`
+	UploadInflight       int     `gorm:"not null;default:0"`
+	ImageCooldownUntil   int64   `gorm:"not null;default:0"` // UTC unix seconds; 0=none, 1=expired probe sentinel
+	UploadCooldownUntil  int64   `gorm:"not null;default:0"` // UTC unix seconds; 0=none
+	CooldownReason       *string `gorm:"size:255"`
+	ImageCooldownStreak  int     `gorm:"not null;default:0"`
+	UploadCooldownStreak int     `gorm:"not null;default:0"`
+	DailyImageDate       string  `gorm:"size:16;not null;default:''"` // Asia/Shanghai YYYY-MM-DD
+	DailyImageCount      int     `gorm:"not null;default:0"`
 }
 
 func (Account) TableName() string { return "accounts" }
 
+// EffectiveStatus 计算账号当前对外的运行态展示（持久状态仅保留 正常/异常/禁用）。
+func (a Account) EffectiveStatus(dailyLimit int, now time.Time) (string, string) {
+	if a.Status != "正常" {
+		return a.Status, ""
+	}
+	nowUnix := now.Unix()
+	today := ShanghaiDay(now)
+	imgCool := a.ImageCooldownUntil > nowUnix
+	upCool := a.UploadCooldownUntil > nowUnix
+	dailyHit := dailyLimit > 0 && a.DailyImageDate == today && a.DailyImageCount >= dailyLimit
+	switch {
+	case imgCool && upCool:
+		return "生图冷却", "both"
+	case imgCool:
+		return "生图冷却", "image"
+	case upCool:
+		return "上传冷却", "upload"
+	case dailyHit:
+		return "达日上限", "daily_limit"
+	default:
+		return "正常", ""
+	}
+}
+
+func (a Account) IsCoolingOrCapped(dailyLimit int, now time.Time) bool {
+	if a.Status != "正常" {
+		return false
+	}
+	_, kind := a.EffectiveStatus(dailyLimit, now)
+	return kind != ""
+}
+
+func (a Account) TodayImageCount(now time.Time) int {
+	if a.DailyImageDate == ShanghaiDay(now) {
+		return a.DailyImageCount
+	}
+	return 0
+}
+
 func (r *Repository) AccountPage(ctx context.Context, page int, pageSize int, query string, accountType string, status string) ([]Account, int64, []string, error) {
+	return r.AccountPageWithLimit(ctx, page, pageSize, query, accountType, status, 0, time.Now().UTC())
+}
+
+func (r *Repository) AccountPageWithLimit(ctx context.Context, page int, pageSize int, query string, accountType string, status string, dailyLimit int, now time.Time) ([]Account, int64, []string, error) {
 	db := r.db.WithContext(ctx).Model(&Account{})
 	if query != "" {
 		operator := "LIKE"
@@ -47,7 +97,39 @@ func (r *Repository) AccountPage(ctx context.Context, page int, pageSize int, qu
 	if accountType != "" {
 		db = db.Where("type = ?", accountType)
 	}
-	if status != "" {
+	nowUnix := now.Unix()
+	today := ShanghaiDay(now)
+	switch status {
+	case "":
+	case "限流", "冷却中":
+		if dailyLimit > 0 {
+			db = db.Where(
+				"status = ? AND (image_cooldown_until > ? OR upload_cooldown_until > ? OR (COALESCE(daily_image_date, '') = ? AND daily_image_count >= ?))",
+				"正常", nowUnix, nowUnix, today, dailyLimit,
+			)
+		} else {
+			db = db.Where("status = ? AND (image_cooldown_until > ? OR upload_cooldown_until > ?)", "正常", nowUnix, nowUnix)
+		}
+	case "生图冷却":
+		db = db.Where("status = ? AND image_cooldown_until > ?", "正常", nowUnix)
+	case "上传冷却":
+		db = db.Where("status = ? AND image_cooldown_until <= ? AND upload_cooldown_until > ?", "正常", nowUnix, nowUnix)
+	case "达日上限":
+		if dailyLimit > 0 {
+			db = db.Where("status = ? AND COALESCE(daily_image_date, '') = ? AND daily_image_count >= ?", "正常", today, dailyLimit)
+		} else {
+			db = db.Where("1 = 0")
+		}
+	case "正常":
+		if dailyLimit > 0 {
+			db = db.Where(
+				"status = ? AND image_cooldown_until <= ? AND upload_cooldown_until <= ? AND (COALESCE(daily_image_date, '') != ? OR daily_image_count < ?)",
+				"正常", nowUnix, nowUnix, today, dailyLimit,
+			)
+		} else {
+			db = db.Where("status = ? AND image_cooldown_until <= ? AND upload_cooldown_until <= ?", "正常", nowUnix, nowUnix)
+		}
+	default:
 		db = db.Where("status = ?", status)
 	}
 	var total int64
@@ -113,35 +195,38 @@ func (r *Repository) NextTextAccount(ctx context.Context, types []string, exclud
 
 func (r *Repository) AccountByEmail(ctx context.Context, email string) (Account, error) {
 	var item Account
-	if err := r.db.WithContext(ctx).Where("email = ?", email).First(&item).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return Account{}, ErrNotFound
-		}
-		return Account{}, err
+	err := r.db.WithContext(ctx).Where("email = ?", email).First(&item).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Account{}, ErrNotFound
 	}
-	return item, nil
+	return item, err
 }
 
 func (r *Repository) AccountByID(ctx context.Context, id int64) (Account, error) {
 	var item Account
-	if err := r.db.WithContext(ctx).First(&item, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return Account{}, ErrNotFound
-		}
-		return Account{}, err
+	err := r.db.WithContext(ctx).Where("id = ?", id).First(&item).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Account{}, ErrNotFound
 	}
-	return item, nil
+	return item, err
 }
 
 func (r *Repository) SaveAccounts(ctx context.Context, items []Account) (int, int, error) {
 	added, updated := 0, 0
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, item := range items {
+			if item.Status == "" || item.Status == "限流" {
+				item.Status = "正常"
+			}
 			var current Account
 			err := tx.Where("email = ?", item.Email).First(&current).Error
 			if err == nil {
-				item.ID = current.ID
+				// Re-importing credentials updates tokens/metadata without wiping active cooldowns or usage counters.
+				if err := tx.Model(&current).Select("access_token", "refresh_token", "id_token", "user_id", "account_id", "type", "is_codex", "proxy", "last_refresh_at", "last_error").Updates(&item).Error; err != nil {
+					return err
+				}
 				updated++
+				continue
 			} else if errors.Is(err, gorm.ErrRecordNotFound) {
 				added++
 			} else {
@@ -196,6 +281,43 @@ func (r *Repository) ReplaceAccountToken(ctx context.Context, email string, item
 	return r.AccountByEmail(ctx, email)
 }
 
+// ReplaceAccountTokenIfMatches 仅当数据库当前 access_token 仍是 oldAccessToken 时写入新凭据，
+// 防止并发导入或刷新被旧结果覆盖。
+func (r *Repository) ReplaceAccountTokenIfMatches(ctx context.Context, id int64, oldAccessToken string, item Account) (Account, bool, error) {
+	values := map[string]any{
+		"access_token":    item.AccessToken,
+		"refresh_token":   item.RefreshToken,
+		"id_token":        item.IDToken,
+		"user_id":         item.UserID,
+		"account_id":      item.AccountID,
+		"type":            item.Type,
+		"is_codex":        item.IsCodex,
+		"last_refresh_at": item.LastRefreshAt,
+		"last_error":      item.LastError,
+	}
+	result := r.db.WithContext(ctx).Model(&Account{}).Where("id = ? AND access_token = ?", id, oldAccessToken).Updates(values)
+	if result.Error != nil {
+		return Account{}, false, result.Error
+	}
+	current, err := r.AccountByID(ctx, id)
+	if err != nil {
+		return Account{}, false, err
+	}
+	return current, result.RowsAffected > 0, nil
+}
+
+// MarkAccountAbnormalIfTokenMatches 仅当账号当前仍使用失效的 token 时标记为异常，避免旧请求覆盖新刷新的凭据。
+func (r *Repository) MarkAccountAbnormalIfTokenMatches(ctx context.Context, id int64, failedToken string, lastError string) (bool, error) {
+	values := map[string]any{"status": "异常"}
+	if lastError != "" {
+		values["last_error"] = lastError
+	}
+	result := r.db.WithContext(ctx).Model(&Account{}).
+		Where("id = ? AND access_token = ? AND status <> ?", id, failedToken, "禁用").
+		Updates(values)
+	return result.RowsAffected > 0, result.Error
+}
+
 func (r *Repository) TouchAccount(ctx context.Context, email string, now string) error {
 	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Update("last_used_at", now)
 	if result.Error != nil {
@@ -207,132 +329,96 @@ func (r *Repository) TouchAccount(ctx context.Context, email string, now string)
 	return nil
 }
 
-func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, plans []string, concurrency int, attempted map[string]bool) (Account, bool, error) {
-	var candidates []Account
-	db := r.db.WithContext(ctx).Where("status = ? AND quota > 0", "正常")
-	webRoute := slices.Contains(routes, "web")
-	if !webRoute {
-		db = db.Where("is_codex = ?", true)
-	}
-	if len(plans) > 0 {
-		db = db.Where("type IN ?", plans)
-	}
-	if err := db.Select("id", "email").Order("last_used_at ASC, id ASC").Limit(100).Find(&candidates).Error; err != nil {
-		return Account{}, false, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	for _, candidate := range candidates {
-		if attempted[*candidate.Email] {
-			continue
-		}
-		claim := r.db.WithContext(ctx).Model(&Account{}).Where(
-			"id = ? AND status = ? AND quota > 0 AND image_inflight < ?",
-			candidate.ID, "正常", concurrency,
-		)
-		if !webRoute {
-			claim = claim.Where("is_codex = ?", true)
-		}
-		if len(plans) > 0 {
-			claim = claim.Where("type IN ?", plans)
-		}
-		result := claim.Updates(map[string]any{"image_inflight": gorm.Expr("image_inflight + ?", 1), "last_used_at": now})
-		if result.Error != nil {
-			return Account{}, false, result.Error
-		}
-		if result.RowsAffected == 0 {
-			continue
-		}
-		item, err := r.AccountByID(ctx, candidate.ID)
-		if err != nil {
-			return Account{}, false, err
-		}
-		return item, true, nil
-	}
-	return Account{}, false, nil
+func (r *Repository) ResetAccountImageInflight(ctx context.Context) error {
+	return r.db.WithContext(ctx).Model(&Account{}).
+		Where("image_inflight > 0 OR upload_inflight > 0").
+		Updates(map[string]any{
+			"image_inflight":  0,
+			"upload_inflight": 0,
+		}).Error
 }
 
-// ImageAccountAvailable 判断是否还有本次请求未尝试过、当前可用的图片账号。
-// 被并发占满但仍能轮到的账号算可用（调用方应继续等待）；已尝试过的账号不算，
-// 避免账号都试过一遍后还在空转。
-func (r *Repository) ImageAccountAvailable(ctx context.Context, routes []string, plans []string, attempted map[string]bool) (bool, error) {
-	db := r.db.WithContext(ctx).Model(&Account{}).Where("status = ? AND quota > 0", "正常")
-	if !slices.Contains(routes, "web") {
-		db = db.Where("is_codex = ?", true)
-	}
-	if len(plans) > 0 {
-		db = db.Where("type IN ?", plans)
-	}
-	if len(attempted) > 0 {
-		emails := make([]string, 0, len(attempted))
-		for email := range attempted {
-			emails = append(emails, email)
-		}
-		db = db.Where("email NOT IN ?", emails)
-	}
-	var count int64
-	if err := db.Count(&count).Error; err != nil {
-		return false, err
-	}
-	return count > 0, nil
+// RecoverLegacyLimitedAccounts 将历史版本因 120 倒扣写死为 status="限流" 的账号迁移到动态冷却体系：
+// 恢复持久状态为 "正常" 并置入单并发过期探活态（image_cooldown_until=1），同时保留 quota/remaining=120 便于紧急回滚旧镜像。
+// 新逻辑不再向 DB 写入 status="限流"，因此仅对历史遗留行生效。
+func (r *Repository) RecoverLegacyLimitedAccounts(ctx context.Context) error {
+	return r.db.WithContext(ctx).Model(&Account{}).
+		Where("status = ?", "限流").
+		Updates(map[string]any{
+			"status":               "正常",
+			"image_cooldown_until": gorm.Expr("CASE WHEN image_cooldown_until = 0 THEN 1 ELSE image_cooldown_until END"),
+			"quota":                gorm.Expr("CASE WHEN quota <= 0 THEN 120 ELSE quota END"),
+			"remaining":            gorm.Expr("CASE WHEN remaining <= 0 THEN 120 ELSE remaining END"),
+		}).Error
 }
 
-func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, success bool, now string) (Account, error) {
+func (r *Repository) ClearAccountCooldown(ctx context.Context, email string) (Account, error) {
 	values := map[string]any{
-		"image_inflight": gorm.Expr("CASE WHEN image_inflight > 0 THEN image_inflight - 1 ELSE 0 END"),
-		"last_used_at":   now,
+		"image_cooldown_until":   0,
+		"upload_cooldown_until":  0,
+		"cooldown_reason":        nil,
+		"image_cooldown_streak":  0,
+		"upload_cooldown_streak": 0,
 	}
-	if success {
-		values["success"] = gorm.Expr("success + 1")
-		values["quota"] = gorm.Expr("CASE WHEN quota > 0 THEN quota - 1 ELSE 0 END")
-		values["remaining"] = gorm.Expr("CASE WHEN remaining > 0 THEN remaining - 1 ELSE 0 END")
-		values["status"] = gorm.Expr("CASE WHEN quota <= 1 THEN ? WHEN status = ? THEN ? ELSE status END", "限流", "限流", "正常")
-	} else {
-		values["fail"] = gorm.Expr("fail + 1")
-	}
-	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(values)
-	if result.Error != nil {
-		return Account{}, result.Error
-	}
-	if result.RowsAffected == 0 {
-		return Account{}, ErrNotFound
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&Account{}).Where("email = ?", email).Updates(values)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return tx.Model(&Account{}).Where("email = ? AND status = ?", email, "限流").Update("status", "正常").Error
+	})
+	if err != nil {
+		return Account{}, err
 	}
 	return r.AccountByEmail(ctx, email)
 }
 
-func (r *Repository) ReleaseImageAccountByID(ctx context.Context, id int64) error {
-	result := r.db.WithContext(ctx).Model(&Account{}).Where("id = ?", id).Update("image_inflight", gorm.Expr("CASE WHEN image_inflight > 0 THEN image_inflight - 1 ELSE 0 END"))
-	return result.Error
-}
-
-func (r *Repository) ResetAccountImageInflight(ctx context.Context) error {
-	return r.db.WithContext(ctx).Model(&Account{}).Where("image_inflight > 0").Update("image_inflight", 0).Error
-}
-
 func (r *Repository) AccountSummary(ctx context.Context) (map[string]int64, error) {
-	var rows []struct {
-		Status string
-		Count  int64
-		Quota  int64
-	}
-	if err := r.db.WithContext(ctx).Model(&Account{}).Select("status, count(*) AS count, coalesce(sum(remaining), 0) AS quota").Group("status").Scan(&rows).Error; err != nil {
+	return r.AccountSummaryWithLimit(ctx, 0, time.Now().UTC())
+}
+
+func (r *Repository) AccountSummaryWithLimit(ctx context.Context, dailyLimit int, now time.Time) (map[string]int64, error) {
+	items, err := r.Accounts(ctx)
+	if err != nil {
 		return nil, err
 	}
-	var inflight int64
-	if err := r.db.WithContext(ctx).Model(&Account{}).Select("coalesce(sum(image_inflight), 0)").Scan(&inflight).Error; err != nil {
-		return nil, err
+	result := map[string]int64{
+		"total":        int64(len(items)),
+		"active":       0,
+		"limited":      0,
+		"abnormal":     0,
+		"disabled":     0,
+		"quota":        0,
+		"inflight":     0,
+		"today_images": 0,
+		"daily_limit":  int64(dailyLimit),
 	}
-	result := map[string]int64{"total": 0, "active": 0, "limited": 0, "abnormal": 0, "disabled": 0, "quota": 0, "inflight": inflight}
-	for _, row := range rows {
-		result["total"] += row.Count
-		switch row.Status {
+	for _, a := range items {
+		result["inflight"] += int64(a.ImageInflight)
+		todayCount := a.TodayImageCount(now)
+		result["today_images"] += int64(todayCount)
+		switch a.Status {
 		case "正常":
-			result["active"], result["quota"] = row.Count, row.Quota
+			_, kind := a.EffectiveStatus(dailyLimit, now)
+			if kind != "" {
+				result["limited"]++
+			} else {
+				result["active"]++
+				if dailyLimit > 0 {
+					result["quota"] += int64(max(0, dailyLimit-todayCount))
+				} else {
+					result["quota"] += int64(max(0, a.Remaining))
+				}
+			}
 		case "限流":
-			result["limited"] = row.Count
+			result["limited"]++
 		case "异常":
-			result["abnormal"] = row.Count
+			result["abnormal"]++
 		case "禁用":
-			result["disabled"] = row.Count
+			result["disabled"]++
 		}
 	}
 	return result, nil

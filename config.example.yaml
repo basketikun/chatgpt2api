@@ -73,6 +73,8 @@ image:
   account_concurrency: 3
   # 生图失败（非内容违规）时更换账号重试的次数
   account_retries: 2
+  # 单账号每日生图软上限（按北京时间自然日统计，0 表示不限制，由上游反馈动态冷却）
+  account_daily_limit: 0
   # Codex 线路生图使用的模型
   codex_model: gpt-6-luna
   # Codex 线路画图工具使用的模型

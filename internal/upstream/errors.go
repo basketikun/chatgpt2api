@@ -18,16 +18,46 @@ type UpstreamHTTPError struct {
 	Context    string
 	StatusCode int
 	Body       string
+	RetryAfter string
 }
 
 func (e *UpstreamHTTPError) Error() string {
 	return fmt.Sprintf("%s failed: HTTP %d: %s", e.Context, e.StatusCode, e.Body)
 }
 
+type CodexStreamError struct {
+	Code            string
+	Message         string
+	ResetsAt        int64
+	ResetsInSeconds int
+}
+
+func (e *CodexStreamError) Error() string {
+	if e.Message != "" {
+		return "Codex 图片生成失败: " + e.Message
+	}
+	if e.Code != "" {
+		return "Codex 图片生成失败: " + e.Code
+	}
+	return "Codex 图片生成失败"
+}
+
 func responseError(context string, response *http.Response) error {
 	body, _ := io.ReadAll(response.Body)
 	response.Body.Close()
-	return &UpstreamHTTPError{Context: context, StatusCode: response.StatusCode, Body: string(body)}
+	return &UpstreamHTTPError{
+		Context:    context,
+		StatusCode: response.StatusCode,
+		Body:       string(body),
+		RetryAfter: strings.TrimSpace(response.Header.Get("Retry-After")),
+	}
+}
+
+func isPostGenerationRetrievalContext(ctx string) bool {
+	return strings.HasPrefix(ctx, "/backend-api/conversations/") ||
+		strings.HasPrefix(ctx, "/backend-api/conversation/") ||
+		strings.HasPrefix(ctx, "/backend-api/files/download/") ||
+		ctx == "image download"
 }
 
 // transientFragments match connection-level failures that are worth retrying.
@@ -65,7 +95,10 @@ func isTransientUpstreamError(err error) bool {
 	}
 	var httpErr *UpstreamHTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.StatusCode == http.StatusTooManyRequests || httpErr.StatusCode >= 500
+		if httpErr.StatusCode == http.StatusTooManyRequests {
+			return isPostGenerationRetrievalContext(httpErr.Context)
+		}
+		return httpErr.StatusCode >= 500
 	}
 	message := strings.ToLower(err.Error())
 	for _, fragment := range transientFragments {

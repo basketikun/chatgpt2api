@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/handler"
@@ -70,6 +71,9 @@ func main() {
 	engine.NoRoute(handler.Static("web"))
 	repo.FailRunningTasks(context.Background(), time.Now().UTC())
 	repo.ResetAccountImageInflight(context.Background())
+	if err := repo.RecoverLegacyLimitedAccounts(context.Background()); err != nil {
+		log.Printf("恢复历史限流账号失败: %v", err)
+	}
 
 	scheduler := service.NewScheduler(accountService, imageService, uploadService, taskService, logService, cfg)
 	scheduler.Run(ctx)
