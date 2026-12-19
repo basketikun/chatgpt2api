@@ -22,14 +22,23 @@ import (
 const codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 type AccountService struct {
-	repo    *repository.Repository
-	proxy   *ProxyService
-	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	repo           *repository.Repository
+	proxy          *ProxyService
+	backendBaseURL string
+	oauthBaseURL   string
+	locksMu        sync.Mutex
+	locks          map[string]*sync.Mutex
 }
 
 func NewAccountService(repo *repository.Repository, proxy *ProxyService) *AccountService {
 	return &AccountService{repo: repo, proxy: proxy, locks: map[string]*sync.Mutex{}}
+}
+
+// WithUpstreamBaseURLs 允许在测试中覆盖 ChatGPT 后端与 OAuth 刷新服务地址。
+func (s *AccountService) WithUpstreamBaseURLs(backendBaseURL string, oauthBaseURL string) *AccountService {
+	s.backendBaseURL = strings.TrimRight(strings.TrimSpace(backendBaseURL), "/")
+	s.oauthBaseURL = strings.TrimRight(strings.TrimSpace(oauthBaseURL), "/")
+	return s
 }
 
 func (s *AccountService) emailLock(email string) *sync.Mutex {
@@ -192,6 +201,41 @@ func (s *AccountService) RefreshTokenAfter401(ctx context.Context, lease reposit
 
 func (s *AccountService) RefreshQuota(ctx context.Context, token string) (repository.Account, error) {
 	return s.remoteInfo(ctx, token)
+}
+
+// QueryMemory 查询指定账号在 ChatGPT 官网的记忆开关状态。
+func (s *AccountService) QueryMemory(ctx context.Context, token string) (chatgpt.MemorySettings, repository.Account, error) {
+	var settings chatgpt.MemorySettings
+	item, err := s.withAccountBackend(ctx, token, func(client *chatgpt.OpenAIBackendAPI) error {
+		var callErr error
+		settings, callErr = client.MemorySettings(ctx)
+		return callErr
+	})
+	return settings, item, err
+}
+
+// SetMemoryEnabled 开启或关闭指定账号在 ChatGPT 官网的记忆开关，并回读确认真实状态。
+func (s *AccountService) SetMemoryEnabled(ctx context.Context, token string, enabled bool) (chatgpt.MemorySettings, repository.Account, error) {
+	var settings chatgpt.MemorySettings
+	item, err := s.withAccountBackend(ctx, token, func(client *chatgpt.OpenAIBackendAPI) error {
+		if err := client.SetMemoryEnabled(ctx, enabled); err != nil {
+			return err
+		}
+		var readErr error
+		settings, readErr = client.MemorySettings(ctx)
+		if readErr != nil {
+			return fmt.Errorf("回读记忆状态失败: %w", readErr)
+		}
+		return nil
+	})
+	return settings, item, err
+}
+
+// ClearConversations 清空指定账号在 ChatGPT 官网的全部历史聊天记录。
+func (s *AccountService) ClearConversations(ctx context.Context, token string) (repository.Account, error) {
+	return s.withAccountBackend(ctx, token, func(client *chatgpt.OpenAIBackendAPI) error {
+		return client.ClearConversations(ctx)
+	})
 }
 
 func (s *AccountService) RecordTextError(ctx context.Context, token string, err error) {
@@ -429,8 +473,12 @@ func (s *AccountService) refreshTokenForEmail(ctx context.Context, email string,
 		s.recordRefreshError(ctx, current.AccessToken, "refresh token failed: missing client_id")
 		return current.AccessToken, force, errors.New("refresh token failed: missing client_id")
 	}
+	authBase := openAIAuthBase
+	if s.oauthBaseURL != "" {
+		authBase = s.oauthBaseURL
+	}
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {current.RefreshToken}, "client_id": {clientID}}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, openAIAuthBase+"/oauth/token", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, authBase+"/oauth/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", openAIUserAgent)
 	response, err := s.proxy.Client(current.Proxy, false, false).Do(req)
@@ -555,6 +603,65 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 	return s.repo.RecordAccountHealthCheck(ctx, item.ID, planType, accountID, remaining, resetAfter)
 }
 
+func (s *AccountService) newBackendAPI(item repository.Account, token string) *chatgpt.OpenAIBackendAPI {
+	accountID := strings.TrimSpace(item.AccountID)
+	if accountID == "" {
+		accountID = tokenAccountID(token)
+	}
+	client := chatgpt.NewOpenAIBackendAPI(token, item.Proxy, s.proxy, s.proxy.config).WithAccountID(accountID)
+	if s.backendBaseURL != "" {
+		client.WithBaseURL(s.backendBaseURL)
+	}
+	return client
+}
+
+// withAccountBackend 在指定账号上执行一次 ChatGPT 官网操作：
+// 复用按邮箱串行化的 OAuth RT 刷新机制；遇到 401 时安全刷新并重试一次；
+// 刷新若因网络/代理抖动失败则绝不误杀账号，仅在确认令牌失效时条件标记异常。
+func (s *AccountService) withAccountBackend(ctx context.Context, token string, fn func(client *chatgpt.OpenAIBackendAPI) error) (repository.Account, error) {
+	email := tokenEmail(token)
+	if email == "" {
+		return repository.Account{}, repository.ErrNotFound
+	}
+	item, err := s.repo.AccountByEmail(ctx, email)
+	if err != nil {
+		return repository.Account{}, err
+	}
+	active, _, _ := s.refreshTokenForEmail(ctx, email, "", false, 24*time.Hour)
+	item, err = s.repo.AccountByEmail(ctx, email)
+	if err != nil {
+		return repository.Account{}, err
+	}
+	if active == "" {
+		active = item.AccessToken
+	}
+
+	client := s.newBackendAPI(item, active)
+	err = fn(client)
+	if err != nil && invalidTokenError(err) {
+		refreshed, authFailed, refreshErr := s.refreshTokenForEmail(ctx, email, active, true, 0)
+		if refreshErr == nil && refreshed != "" && refreshed != active {
+			item, err = s.repo.AccountByEmail(ctx, email)
+			if err != nil {
+				return repository.Account{}, err
+			}
+			active = refreshed
+			client = s.newBackendAPI(item, active)
+			err = fn(client)
+		} else if !authFailed {
+			// 刷新遇代理/网络抖动，不标记账号异常
+			return repository.Account{}, err
+		}
+	}
+	if err != nil {
+		if invalidTokenError(err) {
+			s.MarkInvalidIfTokenMatches(ctx, item.ID, active, err.Error())
+		}
+		return repository.Account{}, err
+	}
+	return item, nil
+}
+
 func itemTokens(items []repository.Account) []string {
 	result := make([]string, 0, len(items))
 	for _, item := range items {
@@ -581,6 +688,12 @@ func tokenEmail(token string) string {
 	profile, _ := tokenClaims(token)["https://api.openai.com/profile"].(map[string]any)
 	email, _ := profile["email"].(string)
 	return email
+}
+
+func tokenAccountID(token string) string {
+	auth, _ := tokenClaims(token)["https://api.openai.com/auth"].(map[string]any)
+	accountID, _ := auth["chatgpt_account_id"].(string)
+	return strings.TrimSpace(accountID)
 }
 
 func tokenID(token string) string {

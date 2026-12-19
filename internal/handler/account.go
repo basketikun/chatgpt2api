@@ -4,10 +4,12 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	"github.com/basketikun/chatgpt2api/internal/service"
+	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 	"github.com/gin-gonic/gin"
 )
 
@@ -25,6 +27,9 @@ func (h *AccountHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/accounts/update", h.update)
 	router.POST("/accounts/quota/refresh", h.refreshQuota)
 	router.POST("/accounts/cooldown/clear", h.clearCooldown)
+	router.POST("/accounts/memory/query", h.queryMemory)
+	router.POST("/accounts/memory/update", h.updateMemory)
+	router.POST("/accounts/conversations/clear", h.clearConversations)
 }
 
 func (h *AccountHandler) list(c *gin.Context) {
@@ -158,6 +163,88 @@ func (h *AccountHandler) clearCooldown(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"item": toAccountResponse(item, h.service.DailyLimit(), time.Now().UTC())})
 }
 
+func (h *AccountHandler) queryMemory(c *gin.Context) {
+	var body AccountQuotaRequest
+	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.AccessToken) == "" {
+		writeError(c, http.StatusBadRequest, errors.New("请选择要查询记忆状态的账号"))
+		return
+	}
+	settings, item, err := h.service.QueryMemory(c.Request.Context(), strings.TrimSpace(body.AccessToken))
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, errors.New("账号不存在"))
+		return
+	}
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, accountActionError(err))
+		return
+	}
+	resp := gin.H{
+		"memory_enabled": settings.MemoryEnabled,
+		"item":           toAccountResponse(item, h.service.DailyLimit(), time.Now().UTC()),
+	}
+	if settings.MemoryOptedOut != nil {
+		resp["memory_opted_out"] = *settings.MemoryOptedOut
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+func (h *AccountHandler) updateMemory(c *gin.Context) {
+	var body AccountMemoryUpdateRequest
+	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.AccessToken) == "" {
+		writeError(c, http.StatusBadRequest, errors.New("请选择要调整记忆开关的账号"))
+		return
+	}
+	if body.Enabled == nil {
+		writeError(c, http.StatusBadRequest, errors.New("请指定要设置的记忆开关状态"))
+		return
+	}
+	settings, item, err := h.service.SetMemoryEnabled(c.Request.Context(), strings.TrimSpace(body.AccessToken), *body.Enabled)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, errors.New("账号不存在"))
+		return
+	}
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, accountActionError(err))
+		return
+	}
+	resp := gin.H{
+		"memory_enabled": settings.MemoryEnabled,
+		"item":           toAccountResponse(item, h.service.DailyLimit(), time.Now().UTC()),
+	}
+	if settings.MemoryOptedOut != nil {
+		resp["memory_opted_out"] = *settings.MemoryOptedOut
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+func (h *AccountHandler) clearConversations(c *gin.Context) {
+	var body AccountQuotaRequest
+	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.AccessToken) == "" {
+		writeError(c, http.StatusBadRequest, errors.New("请选择要清空聊天记录的账号"))
+		return
+	}
+	item, err := h.service.ClearConversations(c.Request.Context(), strings.TrimSpace(body.AccessToken))
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, errors.New("账号不存在"))
+		return
+	}
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, accountActionError(err))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"cleared": true,
+		"item":    toAccountResponse(item, h.service.DailyLimit(), time.Now().UTC()),
+	})
+}
+
+func accountActionError(err error) error {
+	if errors.Is(err, chatgpt.ErrTokenInvalidated) {
+		return errors.New("账号令牌已失效，请重新登录或导入凭证")
+	}
+	return err
+}
+
 func accountFromRequest(r AccountRequest) repository.Account {
 	return repository.Account{AccessToken: r.AccessToken, RefreshToken: r.RefreshToken, IDToken: r.IDToken, Email: r.Email, UserID: r.UserID, AccountID: r.AccountID, Type: r.Type, IsCodex: r.IsCodex, Status: r.Status, Quota: r.Quota, Proxy: r.Proxy, Remaining: r.Remaining, ResetAfter: r.ResetAfter, Success: r.Success, Fail: r.Fail, LastUsedAt: r.LastUsedAt, LastRefreshAt: r.LastRefreshAt, LastError: r.LastError, CreatedAt: r.CreatedAt}
 }
@@ -266,6 +353,12 @@ type DeleteAccountsRequest struct {
 
 type AccountQuotaRequest struct {
 	AccessToken string `json:"access_token" binding:"required"`
+}
+
+// AccountMemoryUpdateRequest contains target account and desired memory switch state.
+type AccountMemoryUpdateRequest struct {
+	AccessToken string `json:"access_token" binding:"required"`
+	Enabled     *bool  `json:"enabled"`
 }
 
 // UpdateAccountRequest contains editable account fields.

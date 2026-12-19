@@ -2437,6 +2437,76 @@ button.nav-item {
   aspect-ratio: 1;
 }
 
+/* ---------- 号池操作菜单与批量结果 ---------- */
+.account-action-menu {
+  min-width: 188px;
+  color: var(--color-text);
+}
+
+.account-action-item {
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.account-action-item:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.account-action-badge {
+  height: 18px;
+  padding-inline: 6px;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.account-action-divider {
+  height: 1px;
+  margin: var(--space-1) var(--space-2);
+  background: var(--color-border);
+}
+
+.account-action-danger {
+  color: var(--color-danger);
+}
+
+.account-action-danger:hover,
+.account-action-danger:focus-visible {
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.account-batch-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 280px;
+  overflow-y: auto;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-muted);
+}
+
+.account-batch-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+}
+
+.account-batch-item:not(:first-child) {
+  border-top: 1px solid var(--color-border);
+}
+
+.account-batch-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1;
+}
+
 /* ---------- 设置 ---------- */
 .settings-layout {
   display: grid;

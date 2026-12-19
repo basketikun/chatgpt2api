@@ -60,7 +60,9 @@ async function send(path, { method = "GET", body, headers = {}, key = session.ge
   }
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
-    throw new Error(errorText(payload.detail) || errorText(payload.error) || payload.message || `请求失败（${response.status}）`);
+    const error = new Error(errorText(payload.detail) || errorText(payload.error) || payload.message || `请求失败（${response.status}）`);
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
@@ -210,12 +212,21 @@ customElements.define("ui-icon", class extends HTMLElement {
   }
 });
 
-/** 把浮层定位到触发按钮下方，空间不足时改为上方。 */
-function anchor(button, panel, height) {
+/** 把浮层定位到触发按钮下方，空间不足时改为上方；支持右对齐以避免超出视口边界。 */
+function anchor(button, panel, height, { align = "left", minWidth = true } = {}) {
   const rect = button.getBoundingClientRect();
-  const above = rect.bottom + height > innerHeight && rect.top > height;
-  const width = Math.max(panel.offsetWidth, rect.width);
-  Object.assign(panel.style, { minWidth: `${rect.width}px`, left: `${Math.max(8, Math.min(rect.left, innerWidth - width - 8))}px`, top: above ? "auto" : `${rect.bottom + 4}px`, bottom: above ? `${innerHeight - rect.top + 4}px` : "auto" });
+  const panelHeight = panel.offsetHeight ? Math.min(height, panel.offsetHeight) : height;
+  const spaceBelow = innerHeight - rect.bottom - 8;
+  const spaceAbove = rect.top - 8;
+  const above = spaceBelow < panelHeight && spaceAbove > spaceBelow;
+  const width = minWidth ? Math.max(panel.offsetWidth, rect.width) : panel.offsetWidth;
+  const rawLeft = align === "right" ? rect.right - width : rect.left;
+  Object.assign(panel.style, {
+    minWidth: minWidth ? `${rect.width}px` : "",
+    left: `${Math.max(8, Math.min(rawLeft, innerWidth - width - 8))}px`,
+    top: above ? "auto" : `${Math.max(8, rect.bottom + 4)}px`,
+    bottom: above ? `${Math.max(8, innerHeight - rect.top + 4)}px` : "auto",
+  });
 }
 
 /* ---------- Popover 兼容层（Safari < 17 降级） ---------- */
@@ -315,9 +326,15 @@ function toggleFallbackPopover(el, force) {
   return open ? hideFallbackPopover(el) : false;
 }
 
-function bindPopover(panel, trigger, owner, anchorHeight = 320) {
+function bindPopover(panel, trigger, owner, anchorHeight = 320, anchorOptions = null) {
   panel.setAttribute("popover", "auto");
-  if (!supportsPopover) popoverMeta.set(panel, { trigger, owner, anchorHeight });
+  if (!supportsPopover) popoverMeta.set(panel, { trigger, owner, anchorHeight, anchorOptions });
+}
+
+function updatePopoverTrigger(panel, trigger) {
+  if (supportsPopover || !panel) return;
+  const meta = popoverMeta.get(panel);
+  if (meta) meta.trigger = trigger;
 }
 
 function cleanupPopover(panel) {
@@ -394,13 +411,19 @@ if (!supportsPopover) {
         continue;
       }
       const rect = trigger.getBoundingClientRect();
-      const box = trigger.closest(".modal-box");
-      const bounds = box ? box.getBoundingClientRect() : { top: 0, bottom: innerHeight, left: 0, right: innerWidth };
+      const box = trigger.closest(".modal-box") || trigger.closest(".table-wrap");
+      const boxRect = box ? box.getBoundingClientRect() : null;
+      const bounds = {
+        top: Math.max(0, boxRect ? boxRect.top : 0),
+        bottom: Math.min(innerHeight, boxRect ? boxRect.bottom : innerHeight),
+        left: Math.max(0, boxRect ? boxRect.left : 0),
+        right: Math.min(innerWidth, boxRect ? boxRect.right : innerWidth),
+      };
       const visible = (rect.width > 0 || rect.height > 0)
         && rect.bottom > bounds.top && rect.top < bounds.bottom
         && rect.right > bounds.left && rect.left < bounds.right;
       if (!visible) hideFallbackPopover(panel);
-      else anchor(trigger, panel, meta?.anchorHeight || 320);
+      else anchor(trigger, panel, meta?.anchorHeight || 320, meta?.anchorOptions || undefined);
     }
   };
   document.addEventListener("scroll", repositionOrClosePopovers, true);
@@ -1470,8 +1493,21 @@ const importText = (data) => `新增 ${data.added} 个，跳过 ${data.skipped} 
 
 const accountOf = (raw) => raw.access_token || raw.accessToken ? { ...raw, access_token: raw.access_token || raw.accessToken, accessToken: undefined } : null;
 
+const isAccountNotFoundError = (error) => error?.status === 404 || /账号不存在/.test(error?.message || "");
+
 Alpine.data("accounts", () => {
   const timers = {};
+  let loadSeq = 0;
+  let gone = false;
+  let lastLoadedAt = 0;
+  let lastAutoRefreshAt = 0;
+  let onVisibilityChange = null;
+  let onWindowFocus = null;
+  let actionMenuEl = null;
+  let actionMenuTrigger = null;
+  let onActionMenuViewportChange = null;
+  let skipActionMenuToggleKey = "";
+  let skipActionMenuToggleAt = 0;
 
   return {
     tab: "accounts",
@@ -1495,6 +1531,11 @@ Alpine.data("accounts", () => {
     models: { open: false, loading: false, items: [] },
     detail: null,
     detailTab: "info",
+    actionMenuKey: "",
+    actionMenuFallback: null,
+    rowActionBusy: {},
+    memoryStates: {},
+    batch: { open: false, action: "", title: "", running: false, total: 0, done: 0, succeeded: 0, failed: 0, rows: [] },
     edit: { open: false, account: null, status: "", proxy: "", saving: false, testing: false },
     imp: { open: false, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false },
 
@@ -1508,33 +1549,229 @@ Alpine.data("accounts", () => {
     init() {
       this.loadAccounts();
       this.$watch("tab", (tab) => {
-        Object.values(timers).forEach(clearTimeout);
+        this.closeActionMenu();
         tab === "accounts" ? this.loadAccounts() : this.loadSources(tab);
       });
       this.$watch("query", () => this.reload());
       this.$watch("type", () => this.reload());
       this.$watch("status", () => this.reload());
+
+      onVisibilityChange = () => {
+        if (document.hidden) return;
+        this.triggerForegroundRefresh("visibility");
+      };
+      onWindowFocus = () => {
+        this.triggerForegroundRefresh("focus");
+      };
+      onActionMenuViewportChange = (event) => {
+        if (!actionMenuEl || !isPopoverOpen(actionMenuEl)) return;
+        const scrollTarget = event?.type === "scroll" ? event.target : null;
+        if (scrollTarget && (scrollTarget === actionMenuEl || (scrollTarget instanceof Node && actionMenuEl.contains(scrollTarget)))) return;
+        if (!actionMenuTrigger || !actionMenuTrigger.isConnected) {
+          this.closeActionMenu();
+          return;
+        }
+        const rect = actionMenuTrigger.getBoundingClientRect();
+        const clip = actionMenuTrigger.closest(".table-wrap") || actionMenuTrigger.closest(".main");
+        const clipRect = clip ? clip.getBoundingClientRect() : null;
+        const topBound = Math.max(0, clipRect ? clipRect.top : 0);
+        const bottomBound = Math.min(innerHeight, clipRect ? clipRect.bottom : innerHeight);
+        const leftBound = Math.max(0, clipRect ? clipRect.left : 0);
+        const rightBound = Math.min(innerWidth, clipRect ? clipRect.right : innerWidth);
+        const visible = (rect.width > 0 || rect.height > 0)
+          && rect.bottom > topBound && rect.top < bottomBound
+          && rect.right > leftBound && rect.left < rightBound;
+        if (!visible) this.closeActionMenu();
+        else this.positionActionMenu();
+      };
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      window.addEventListener("focus", onWindowFocus);
+      document.addEventListener("scroll", onActionMenuViewportChange, true);
+      window.addEventListener("resize", onActionMenuViewportChange);
     },
 
     destroy() {
+      gone = true;
+      this.closeActionMenu();
       Object.values(timers).forEach(clearTimeout);
+      if (onVisibilityChange) {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        onVisibilityChange = null;
+      }
+      if (onWindowFocus) {
+        window.removeEventListener("focus", onWindowFocus);
+        onWindowFocus = null;
+      }
+      if (onActionMenuViewportChange) {
+        document.removeEventListener("scroll", onActionMenuViewportChange, true);
+        window.removeEventListener("resize", onActionMenuViewportChange);
+        onActionMenuViewportChange = null;
+      }
+      actionMenuEl = null;
+    },
+
+    canAutoRefresh() {
+      return !gone
+        && !document.hidden
+        && this.tab === "accounts"
+        && !this.loading
+        && !this.busy
+        && !this.hasRowActionBusy
+        && !this.actionMenuKey
+        && !this.batch.running
+        && !this.edit.open
+        && !this.edit.saving
+        && !this.imp.open
+        && !this.imp.submitting
+        && !this.poolForm.open
+        && !this.serverForm.open
+        && !this.browser.open
+        && !Alpine.store("confirm").open;
+    },
+
+    triggerForegroundRefresh(source) {
+      if (!this.canAutoRefresh()) return;
+      const now = Date.now();
+      if (source === "focus") {
+        if (now - lastAutoRefreshAt < 2000 || now - lastLoadedAt < 2000) return;
+      } else if (now - lastAutoRefreshAt < 500) {
+        return;
+      }
+      lastAutoRefreshAt = now;
+      this.loadAccounts({ silent: true, keepSelection: true });
+    },
+
+    sameAccount(a, b) {
+      if (!a || !b) return false;
+      if (a.access_token && b.access_token && a.access_token === b.access_token) return true;
+      if (a.email && b.email && a.email === b.email) return true;
+      return false;
+    },
+
+    findAccount(items, target) {
+      if (!Array.isArray(items) || !target) return null;
+      return items.find((item) => this.sameAccount(item, target)) || null;
+    },
+
+    closeModalsForAccount(account) {
+      if (!account) return;
+      if (this.actionMenuAccount && this.sameAccount(this.actionMenuAccount, account)) {
+        this.closeActionMenu();
+      }
+      if (this.detail && this.sameAccount(this.detail, account)) {
+        this.detail = null;
+      }
+      if (this.edit.open && this.edit.account && this.sameAccount(this.edit.account, account)) {
+        this.edit.open = false;
+        this.edit.account = null;
+      }
     },
 
     /* ---------- 账号 ---------- */
-    async loadAccounts() {
-      this.loading = true;
+    async loadAccounts({ silent = false, keepSelection = false } = {}) {
+      const seq = ++loadSeq;
+      if (!silent) this.loading = true;
       const params = new URLSearchParams({ page: this.page, page_size: this.size, query: this.query, type: this.type, status: this.status });
       try {
-        const [summary, data] = await Promise.all([api("/api/accounts/summary"), api(`/api/accounts?${params}`)]);
-        Object.assign(this, { summary, items: data.items, types: data.types, total: data.total, selected: [] });
+        let [summary, data] = await Promise.all([api("/api/accounts/summary"), api(`/api/accounts?${params}`)]);
+        if (gone || seq !== loadSeq) return;
+
+        if (data.total === 0 && this.page > 1) {
+          this.page = 1;
+        } else if (this.page > 1 && data.items.length === 0 && data.total > 0) {
+          this.page = Math.max(1, Math.ceil(data.total / this.size));
+          const fallbackParams = new URLSearchParams({ page: this.page, page_size: this.size, query: this.query, type: this.type, status: this.status });
+          data = await api(`/api/accounts?${fallbackParams}`);
+          if (gone || seq !== loadSeq) return;
+        }
+
+        let nextSelected = [];
+        if (keepSelection && this.selected.length) {
+          const prevByToken = new Map(this.items.map((item) => [item.access_token, item]));
+          const currentTokens = new Set(data.items.map((item) => item.access_token));
+          const currentByEmail = new Map(data.items.filter((item) => item.email).map((item) => [item.email, item]));
+          for (const token of this.selected) {
+            if (currentTokens.has(token)) {
+              if (!nextSelected.includes(token)) nextSelected.push(token);
+            } else {
+              const prev = prevByToken.get(token);
+              const rotated = prev?.email ? currentByEmail.get(prev.email) : null;
+              if (rotated && !nextSelected.includes(rotated.access_token)) {
+                nextSelected.push(rotated.access_token);
+              }
+            }
+          }
+        }
+
+        Object.assign(this, { summary, items: data.items, types: data.types, total: data.total, selected: nextSelected });
+        lastLoadedAt = Date.now();
+
+        if (this.batch.rows.length) {
+          for (const row of this.batch.rows) {
+            const matched = this.findAccount(data.items, row.account);
+            if (matched) row.account = matched;
+          }
+        }
+
+        const openTargets = [];
+        if (this.detail) openTargets.push({ kind: "detail", account: this.detail });
+        if (this.edit.open && this.edit.account) openTargets.push({ kind: "edit", account: this.edit.account });
+
+        const missingTargets = [];
+        for (const target of openTargets) {
+          const matched = this.findAccount(data.items, target.account);
+          if (matched) {
+            if (target.kind === "detail") this.detail = matched;
+            else if (this.edit.open) this.edit.account = matched;
+          } else {
+            missingTargets.push(target);
+          }
+        }
+
+        if (missingTargets.length) {
+          const noFilter = !this.query && !this.type && !this.status;
+          const hasCompletePool = summary.total === 0 || (noFilter && data.items.length >= data.total);
+          if (hasCompletePool) {
+            for (const target of missingTargets) this.closeModalsForAccount(target.account);
+          } else {
+            const verifiedByEmail = new Map();
+            for (const target of missingTargets) {
+              const email = target.account?.email;
+              if (!email) continue;
+              if (!verifiedByEmail.has(email)) {
+                try {
+                  const lookupParams = new URLSearchParams({ page: 1, page_size: 20, query: email, type: "", status: "" });
+                  const lookup = await api(`/api/accounts?${lookupParams}`);
+                  if (gone || seq !== loadSeq) return;
+                  verifiedByEmail.set(email, lookup);
+                } catch {
+                  verifiedByEmail.set(email, null);
+                }
+              }
+              const lookup = verifiedByEmail.get(email);
+              if (!lookup) continue;
+              const matched = this.findAccount(lookup.items, target.account);
+              if (matched) {
+                if (target.kind === "detail" && this.detail && this.sameAccount(this.detail, target.account)) {
+                  this.detail = matched;
+                } else if (target.kind === "edit" && this.edit.open && this.edit.account && this.sameAccount(this.edit.account, target.account)) {
+                  this.edit.account = matched;
+                }
+              } else if (lookup.total <= lookup.items.length) {
+                this.closeModalsForAccount(target.account);
+              }
+            }
+          }
+        }
       } catch (error) {
-        toast(error.message);
+        if (!gone && seq === loadSeq && !silent) toast(error.message);
       } finally {
-        this.loading = false;
+        if (!gone && seq === loadSeq) this.loading = false;
       }
     },
 
     reload() {
+      this.closeActionMenu();
       this.page = 1;
       this.loadAccounts();
     },
@@ -1568,15 +1805,22 @@ Alpine.data("accounts", () => {
     mask: (value) => `${value.slice(0, 28)}…${value.slice(-14)}`,
 
     async remove(tokens, title) {
+      const targetTokens = [...tokens];
+      if (!targetTokens.length) return;
       if (!await confirmDialog({ title, text: "删除后无法恢复。", ok: "删除" })) return;
+      const targetAccounts = targetTokens.map((token) => this.items.find((item) => item.access_token === token) || { access_token: token });
       this.busy = "delete";
       try {
-        await api("/api/accounts", { method: "DELETE", body: { tokens } });
-        await this.loadAccounts();
+        await api("/api/accounts", { method: "DELETE", body: { tokens: targetTokens } });
+        targetAccounts.forEach((account) => this.closeModalsForAccount(account));
       } catch (error) {
         toast(error.message);
       } finally {
-        this.busy = "";
+        try {
+          await this.loadAccounts({ silent: true });
+        } finally {
+          this.busy = "";
+        }
       }
     },
 
@@ -1584,12 +1828,19 @@ Alpine.data("accounts", () => {
       this.busy = "quota";
       try {
         const data = await api("/api/accounts/quota", { method: "POST" });
-        if (data.errors.length) toast(`${data.queried} 个账号已更新，${data.errors.length} 个失败：${data.errors[0].error}`);
-        await this.loadAccounts();
+        if (data.errors?.length) {
+          toast(`${data.queried} 个账号已更新，${data.errors.length} 个失败：${data.errors[0].error}`);
+        } else {
+          toast(data.queried ? `已刷新全部 ${data.queried} 个账号` : "没有可刷新的账号", data.queried ? "success" : "info");
+        }
       } catch (error) {
         toast(error.message);
       } finally {
-        this.busy = "";
+        try {
+          await this.loadAccounts({ silent: true });
+        } finally {
+          this.busy = "";
+        }
       }
     },
 
@@ -1621,29 +1872,386 @@ Alpine.data("accounts", () => {
     },
 
     async clearCooldown(account) {
+      if (!account) return;
       this.busy = account.access_token;
       try {
         const data = await api("/api/accounts/cooldown/clear", { method: "POST", body: { access_token: account.access_token } });
-        if (this.detail && this.detail.access_token === account.access_token && data.item) this.detail = data.item;
+        this.syncAccountItem(account.access_token, data.item);
         toast("已解除该账号冷却", "info");
-        await this.loadAccounts();
       } catch (error) {
+        if (isAccountNotFoundError(error)) this.closeModalsForAccount(account);
         toast(error.message);
       } finally {
-        this.busy = "";
+        try {
+          await this.loadAccounts({ silent: true, keepSelection: true });
+        } finally {
+          this.busy = "";
+        }
       }
     },
 
     async refreshQuota(account) {
+      if (!account) return;
       this.busy = account.access_token;
       try {
-        await api("/api/accounts/quota/refresh", { method: "POST", body: { access_token: account.access_token } });
-        await this.loadAccounts();
+        const data = await api("/api/accounts/quota/refresh", { method: "POST", body: { access_token: account.access_token } });
+        const item = data.item || account;
+        this.syncAccountItem(account.access_token, data.item);
+        const status = item.effective_status || item.status || "";
+        const summary = [status, item.type].filter(Boolean).join(" · ");
+        toast(summary ? `已刷新：${summary}` : "已刷新账号状态与套餐", "success");
       } catch (error) {
+        if (isAccountNotFoundError(error)) this.closeModalsForAccount(account);
         toast(error.message);
       } finally {
-        this.busy = "";
+        try {
+          await this.loadAccounts({ silent: true, keepSelection: true });
+        } finally {
+          this.busy = "";
+        }
       }
+    },
+
+    accountKey(account) {
+      return account?.email || account?.access_token || "";
+    },
+
+    get actionMenuAccount() {
+      if (!this.actionMenuKey) return null;
+      return this.items.find((item) => this.accountKey(item) === this.actionMenuKey) || this.actionMenuFallback;
+    },
+
+    get hasRowActionBusy() {
+      return Object.keys(this.rowActionBusy).length > 0;
+    },
+
+    isActionMenuOpen(account) {
+      const key = this.accountKey(account);
+      return Boolean(key && this.actionMenuKey === key);
+    },
+
+    isRowActionBusy(account) {
+      const key = this.accountKey(account);
+      return Boolean(key && this.rowActionBusy[key]);
+    },
+
+    rowActionBusyText(account) {
+      const action = this.rowActionBusy[this.accountKey(account)];
+      return {
+        "memory-query": "正在查询记忆…",
+        "memory-on": "正在开启记忆…",
+        "memory-off": "正在关闭记忆…",
+        "clear-conversations": "正在清空聊天记录…",
+      }[action] || "正在执行…";
+    },
+
+    setRowActionBusy(key, action) {
+      if (!key) return;
+      this.rowActionBusy = { ...this.rowActionBusy, [key]: action };
+    },
+
+    clearRowActionBusy(key) {
+      if (!key || !this.rowActionBusy[key]) return;
+      const next = { ...this.rowActionBusy };
+      delete next[key];
+      this.rowActionBusy = next;
+    },
+
+    registerActionMenu(el) {
+      if (!el || actionMenuEl === el) return;
+      actionMenuEl = el;
+      bindPopover(el, null, null, 220, { align: "right", minWidth: false });
+      el.addEventListener("toggle", (event) => {
+        if (event.newState === "closed" && !isPopoverOpen(el)) {
+          this.actionMenuKey = "";
+          this.actionMenuFallback = null;
+          actionMenuTrigger = null;
+        }
+      });
+    },
+
+    positionActionMenu() {
+      if (!actionMenuEl || !actionMenuTrigger || !isPopoverOpen(actionMenuEl)) return;
+      anchor(actionMenuTrigger, actionMenuEl, 220, { align: "right", minWidth: false });
+    },
+
+    closeActionMenu() {
+      if (actionMenuEl && isPopoverOpen(actionMenuEl)) {
+        try {
+          actionMenuEl.hidePopover();
+        } catch {}
+      }
+      this.actionMenuKey = "";
+      this.actionMenuFallback = null;
+      actionMenuTrigger = null;
+    },
+
+    prepareActionMenuToggle(account) {
+      const key = this.accountKey(account);
+      if (key && this.isActionMenuOpen(account)) {
+        skipActionMenuToggleKey = key;
+        skipActionMenuToggleAt = Date.now();
+      } else {
+        skipActionMenuToggleKey = "";
+        skipActionMenuToggleAt = 0;
+      }
+    },
+
+    toggleActionMenu(account, trigger) {
+      const key = this.accountKey(account);
+      if (!key || !actionMenuEl || !trigger) return;
+      if (skipActionMenuToggleKey === key && Date.now() - skipActionMenuToggleAt < 500) {
+        skipActionMenuToggleKey = "";
+        skipActionMenuToggleAt = 0;
+        this.closeActionMenu();
+        return;
+      }
+      skipActionMenuToggleKey = "";
+      skipActionMenuToggleAt = 0;
+      if (this.isActionMenuOpen(account) && isPopoverOpen(actionMenuEl)) {
+        this.closeActionMenu();
+        return;
+      }
+      this.actionMenuKey = key;
+      this.actionMenuFallback = account;
+      actionMenuTrigger = trigger;
+      updatePopoverTrigger(actionMenuEl, trigger);
+      if (!isPopoverOpen(actionMenuEl)) {
+        actionMenuEl.showPopover();
+      }
+      this.positionActionMenu();
+      this.$nextTick(() => this.positionActionMenu());
+    },
+
+    async runRowAction(action) {
+      const account = this.actionMenuAccount;
+      this.closeActionMenu();
+      if (!account) return;
+      if (action === "memory-query") return this.queryAccountMemory(account);
+      if (action === "memory-on") return this.toggleAccountMemory(account, true);
+      if (action === "memory-off") return this.toggleAccountMemory(account, false);
+      if (action === "clear-conversations") return this.clearAccountConversations(account);
+    },
+
+    memoryState(account) {
+      return this.memoryStates[this.accountKey(account)] || null;
+    },
+
+    setMemoryState(account, patch) {
+      const key = this.accountKey(account);
+      if (!key) return;
+      const prev = this.memoryStates[key] || { enabled: null, optedOut: null, checkedAt: "", error: "" };
+      this.memoryStates = { ...this.memoryStates, [key]: { ...prev, ...patch } };
+    },
+
+    memoryBadgeText(account) {
+      const state = this.memoryState(account);
+      if (!state || state.enabled == null) return "未查询";
+      return state.enabled ? "已开启" : "已关闭";
+    },
+
+    memoryBadgeClass(account) {
+      const state = this.memoryState(account);
+      if (!state || state.enabled == null) return "badge-neutral";
+      return state.enabled ? "badge-success" : "badge-neutral";
+    },
+
+    syncAccountItem(oldToken, nextItem) {
+      if (!nextItem) return;
+      const idx = this.items.findIndex((item) => item.access_token === oldToken || (nextItem.email && item.email === nextItem.email));
+      if (idx >= 0) this.items.splice(idx, 1, nextItem);
+      if (this.detail && (this.detail.access_token === oldToken || (nextItem.email && this.detail.email === nextItem.email))) this.detail = nextItem;
+      if (this.edit.open && this.edit.account && (this.edit.account.access_token === oldToken || (nextItem.email && this.edit.account.email === nextItem.email))) this.edit.account = nextItem;
+      if (oldToken && nextItem.access_token && oldToken !== nextItem.access_token) {
+        this.selected = this.selected.map((token) => token === oldToken ? nextItem.access_token : token);
+      }
+    },
+
+    async queryAccountMemory(account) {
+      if (!account || this.isRowActionBusy(account)) return;
+      const busyKey = this.accountKey(account);
+      this.setRowActionBusy(busyKey, "memory-query");
+      try {
+        const data = await api("/api/accounts/memory/query", { method: "POST", body: { access_token: account.access_token } });
+        this.syncAccountItem(account.access_token, data.item);
+        this.setMemoryState(data.item || account, {
+          enabled: Boolean(data.memory_enabled),
+          optedOut: typeof data.memory_opted_out === "boolean" ? data.memory_opted_out : null,
+          checkedAt: new Date().toISOString(),
+          error: "",
+        });
+        toast(data.memory_enabled ? "记忆状态：已开启" : "记忆状态：已关闭", "info");
+      } catch (error) {
+        if (isAccountNotFoundError(error)) this.closeModalsForAccount(account);
+        else this.setMemoryState(account, { error: error.message });
+        toast(error.message);
+      } finally {
+        try {
+          await this.loadAccounts({ silent: true, keepSelection: true });
+        } finally {
+          this.clearRowActionBusy(busyKey);
+        }
+      }
+    },
+
+    async toggleAccountMemory(account, enabled) {
+      if (!account || this.isRowActionBusy(account)) return;
+      const busyKey = this.accountKey(account);
+      this.setRowActionBusy(busyKey, enabled ? "memory-on" : "memory-off");
+      try {
+        const data = await api("/api/accounts/memory/update", { method: "POST", body: { access_token: account.access_token, enabled } });
+        this.syncAccountItem(account.access_token, data.item);
+        this.setMemoryState(data.item || account, {
+          enabled: Boolean(data.memory_enabled),
+          optedOut: typeof data.memory_opted_out === "boolean" ? data.memory_opted_out : null,
+          checkedAt: new Date().toISOString(),
+          error: "",
+        });
+        toast(data.memory_enabled ? "已开启该账号的记忆功能" : "已关闭该账号的记忆功能", "success");
+      } catch (error) {
+        if (isAccountNotFoundError(error)) this.closeModalsForAccount(account);
+        else this.setMemoryState(account, { error: error.message });
+        toast(error.message);
+      } finally {
+        try {
+          await this.loadAccounts({ silent: true, keepSelection: true });
+        } finally {
+          this.clearRowActionBusy(busyKey);
+        }
+      }
+    },
+
+    async clearAccountConversations(account) {
+      if (!account || this.isRowActionBusy(account)) return;
+      const name = account.email || "当前账号";
+      if (!await confirmDialog({ title: "清空聊天记录", text: `将清空「${name}」在官网的全部历史聊天记录，清空后无法恢复。`, ok: "确认清空" })) return;
+      const busyKey = this.accountKey(account);
+      this.setRowActionBusy(busyKey, "clear-conversations");
+      try {
+        const data = await api("/api/accounts/conversations/clear", { method: "POST", body: { access_token: account.access_token } });
+        this.syncAccountItem(account.access_token, data.item);
+        toast("已清空该账号的全部聊天记录", "success");
+      } catch (error) {
+        if (isAccountNotFoundError(error)) this.closeModalsForAccount(account);
+        toast(error.message);
+      } finally {
+        try {
+          await this.loadAccounts({ silent: true, keepSelection: true });
+        } finally {
+          this.clearRowActionBusy(busyKey);
+        }
+      }
+    },
+
+    get batchProgress() {
+      return this.batch.total ? Math.round(this.batch.done / this.batch.total * 100) : 0;
+    },
+
+    get batchStatusText() {
+      if (this.batch.running) return "执行中";
+      if (!this.batch.failed) return "已完成";
+      return this.batch.succeeded ? "部分失败" : "全部失败";
+    },
+
+    get batchStatusClass() {
+      if (this.batch.running) return "badge-info";
+      if (!this.batch.failed) return "badge-success";
+      return this.batch.succeeded ? "badge-warning" : "badge-error";
+    },
+
+    get batchProgressClass() {
+      if (!this.batch.failed) return "progress-neutral";
+      return this.batch.succeeded ? "progress-warning" : "progress-error";
+    },
+
+    batchRowStatusText(status) {
+      return { pending: "等待中", running: "处理中", success: "成功", error: "失败" }[status] || "等待中";
+    },
+
+    batchRowBadgeClass(status) {
+      return { pending: "badge-neutral", running: "badge-info", success: "badge-success", error: "badge-error" }[status] || "badge-neutral";
+    },
+
+    selectedAccounts() {
+      const byToken = new Map(this.items.map((item) => [item.access_token, item]));
+      return this.selected.map((token) => byToken.get(token) || { access_token: token, email: "" });
+    },
+
+    async runBatchMemory(enabled) {
+      const accounts = this.selectedAccounts();
+      if (!accounts.length) return;
+      await this.executeBatchRows(enabled ? "memory_on" : "memory_off", enabled ? "批量开启记忆" : "批量关闭记忆", accounts);
+    },
+
+    async runBatchClearConversations() {
+      const accounts = this.selectedAccounts();
+      if (!accounts.length) return;
+      if (!await confirmDialog({ title: "批量清空聊天记录", text: `将清空所选 ${accounts.length} 个账号在官网的全部历史聊天记录，清空后无法恢复。`, ok: "确认清空" })) return;
+      await this.executeBatchRows("clear_conversations", "批量清空聊天记录", accounts);
+    },
+
+    async retryBatchFailed() {
+      if (this.batch.running) return;
+      const failedAccounts = this.batch.rows.filter((row) => row.status === "error").map((row) => row.account);
+      if (!failedAccounts.length) return;
+      await this.executeBatchRows(this.batch.action, this.batch.title, failedAccounts);
+    },
+
+    async executeBatchRows(action, title, accounts) {
+      const rows = accounts.map((account, index) => ({
+        key: `${this.accountKey(account)}-${index}`,
+        account,
+        label: account.email || `账号 ${index + 1}`,
+        status: "pending",
+        message: "",
+      }));
+      this.batch = { open: true, action, title, running: true, total: rows.length, done: 0, succeeded: 0, failed: 0, rows };
+
+      const concurrency = Math.min(3, rows.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < rows.length) {
+          const idx = cursor++;
+          const row = this.batch.rows[idx];
+          const account = row.account;
+          row.status = "running";
+          row.message = "";
+          try {
+            if (action === "memory_on" || action === "memory_off") {
+              const enabled = action === "memory_on";
+              const data = await api("/api/accounts/memory/update", { method: "POST", body: { access_token: account.access_token, enabled } });
+              const nextAccount = data.item || account;
+              row.account = nextAccount;
+              this.syncAccountItem(account.access_token, data.item);
+              this.setMemoryState(nextAccount, {
+                enabled: Boolean(data.memory_enabled),
+                optedOut: typeof data.memory_opted_out === "boolean" ? data.memory_opted_out : null,
+                checkedAt: new Date().toISOString(),
+                error: "",
+              });
+              row.message = data.memory_enabled ? "记忆已开启" : "记忆已关闭";
+            } else {
+              const data = await api("/api/accounts/conversations/clear", { method: "POST", body: { access_token: account.access_token } });
+              row.account = data.item || account;
+              this.syncAccountItem(account.access_token, data.item);
+              row.message = "聊天记录已清空";
+            }
+            row.status = "success";
+            this.batch.succeeded++;
+          } catch (error) {
+            row.status = "error";
+            row.message = error.message || "执行失败";
+            this.batch.failed++;
+            if (isAccountNotFoundError(error)) this.closeModalsForAccount(account);
+          } finally {
+            this.batch.done++;
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      this.batch.running = false;
+      await this.loadAccounts({ silent: true, keepSelection: true });
     },
 
     async loadModels(refresh) {
@@ -1676,15 +2284,22 @@ Alpine.data("accounts", () => {
     },
 
     async saveEdit() {
+      const target = this.edit.account;
+      if (!target) return;
       this.edit.saving = true;
       try {
-        await api("/api/accounts/update", { method: "POST", body: { access_token: this.edit.account.access_token, status: this.edit.status, proxy: this.edit.proxy } });
+        const data = await api("/api/accounts/update", { method: "POST", body: { access_token: target.access_token, status: this.edit.status, proxy: this.edit.proxy } });
+        this.syncAccountItem(target.access_token, data.item);
         this.edit.open = false;
-        await this.loadAccounts();
       } catch (error) {
+        if (isAccountNotFoundError(error)) this.closeModalsForAccount(target);
         toast(error.message);
       } finally {
-        this.edit.saving = false;
+        try {
+          await this.loadAccounts({ silent: true, keepSelection: true });
+        } finally {
+          this.edit.saving = false;
+        }
       }
     },
 
@@ -1712,11 +2327,14 @@ Alpine.data("accounts", () => {
         const data = await api(path, { method: "POST", body });
         this.imp.open = false;
         toast(importText(data), data.errors.length ? "error" : "info");
-        await this.loadAccounts();
       } catch (error) {
         toast(error.message);
       } finally {
-        this.imp.submitting = false;
+        try {
+          await this.loadAccounts({ silent: true });
+        } finally {
+          this.imp.submitting = false;
+        }
       }
     },
 
@@ -1776,17 +2394,27 @@ Alpine.data("accounts", () => {
 
     async loadSources(tab) {
       const { key, path } = SOURCES[tab];
+      const hadRunning = Array.isArray(this[key]) && this[key].some((item) => ["pending", "running"].includes(item.import_job?.status));
       try {
-        this[key] = (await api(path))[key];
+        const nextItems = (await api(path))[key];
+        if (gone) return;
+        this[key] = nextItems;
+        const stillRunning = nextItems.some((item) => ["pending", "running"].includes(item.import_job?.status));
         this.watchJobs(tab);
+        if (hadRunning && !stillRunning && this.tab === "accounts") {
+          await this.loadAccounts({ silent: true, keepSelection: true });
+        }
       } catch (error) {
-        toast(error.message);
+        if (!gone && this.tab === tab) toast(error.message);
       }
     },
 
     watchJobs(tab) {
       clearTimeout(timers[tab]);
-      if (this[SOURCES[tab].key].some((item) => ["pending", "running"].includes(item.import_job?.status))) timers[tab] = setTimeout(() => this.loadSources(tab), 1500);
+      if (gone) return;
+      if (Array.isArray(this[SOURCES[tab].key]) && this[SOURCES[tab].key].some((item) => ["pending", "running"].includes(item.import_job?.status))) {
+        timers[tab] = setTimeout(() => this.loadSources(tab), 1500);
+      }
     },
 
     progress: (job) => job.total ? Math.round(job.completed / job.total * 100) : 0,
