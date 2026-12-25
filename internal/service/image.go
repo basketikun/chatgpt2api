@@ -42,6 +42,7 @@ type uploadTask struct {
 }
 
 const (
+	webdavTimeout       = 60 * time.Second
 	webdavQueueSize     = 64
 	webdavUploadWorkers = 2
 	webdavUploadRetries = 3
@@ -645,7 +646,9 @@ func (s *ImageService) path(rel string) (string, error) {
 }
 func (s *ImageService) webdav() *gowebdav.Client {
 	settings := s.config.Image.Storage
-	return gowebdav.NewClient(settings.WebDAVURL, settings.WebDAVUsername, settings.WebDAVPassword)
+	client := gowebdav.NewClient(settings.WebDAVURL, settings.WebDAVUsername, settings.WebDAVPassword)
+	client.SetTimeout(webdavTimeout)
+	return client
 }
 
 type localImage struct {
