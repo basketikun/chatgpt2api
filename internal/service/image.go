@@ -404,11 +404,9 @@ func (s *ImageService) Zip(ctx context.Context, paths []string, output io.Writer
 }
 
 func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
-	if !s.config.Image.Storage.Enabled || s.config.Image.Storage.Mode == "local" {
+	if !s.config.Image.Storage.Enabled || s.config.Image.Storage.WebDAVURL == "" {
 		return nil, errors.New("WebDAV 图片存储未启用")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	items, err := s.repo.Files(ctx, "image")
 	if err != nil {
 		return nil, err
@@ -451,7 +449,10 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 			continue
 		}
 		item.Local, item.WebDAV, item.Storage, item.RemoteURL = true, true, "both", strings.TrimSuffix(s.config.Image.Storage.WebDAVURL, "/")+"/"+remote
-		if err := s.repo.SaveFile(ctx, item); err != nil {
+		s.mu.Lock()
+		err = s.repo.SaveFile(ctx, item)
+		s.mu.Unlock()
+		if err != nil {
 			failed++
 			continue
 		}
