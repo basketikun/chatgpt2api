@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"log"
 	"mime"
 	"os"
 	"path/filepath"
@@ -30,7 +31,21 @@ type ImageService struct {
 	config *config.Config
 	root   string
 	mu     sync.Mutex
+
+	queueOnce sync.Once
+	queue     chan uploadTask
 }
+
+type uploadTask struct {
+	rel  string
+	data []byte
+}
+
+const (
+	webdavQueueSize     = 64
+	webdavUploadWorkers = 2
+	webdavUploadRetries = 3
+)
 
 type StoredImage struct {
 	Rel     string
@@ -53,6 +68,8 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+".png"))
 	settings := s.config.Image.Storage
 	local, webdav := settings.Mode != "webdav", settings.Enabled && (settings.Mode == "webdav" || settings.Mode == "both")
+	// mode=both：本地落盘后立即返回，WebDAV 上传交给后台队列，不再阻塞生图请求
+	async := local && webdav
 	remote := ""
 	if local {
 		path, err := s.path(rel)
@@ -66,7 +83,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 			return StoredImage{}, err
 		}
 	}
-	if webdav {
+	if webdav && !async {
 		client := s.webdav()
 		if err := client.MkdirAll(filepath.ToSlash(filepath.Dir(filepath.Join(settings.WebDAVRootPath, rel))), 0755); err != nil {
 			return StoredImage{}, err
@@ -78,23 +95,101 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 	}
 	width, height := imageSize(data)
 	storage := "local"
-	if webdav {
+	if webdav && !async {
 		storage = "webdav"
 	}
-	if local && webdav {
+	if local && webdav && !async {
 		storage = "both"
 	}
-	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Prompt: prompt, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
+	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav && !async, RemoteURL: remote, Prompt: prompt, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.repo.SaveFile(ctx, item); err != nil {
+	err := s.repo.SaveFile(ctx, item)
+	s.mu.Unlock()
+	if err != nil {
 		return StoredImage{}, err
+	}
+	if async {
+		s.enqueueUpload(rel, data)
 	}
 	public := settings.PublicBaseURL
 	if public == "" {
 		public = baseURL + "/images"
 	}
 	return StoredImage{Rel: rel, URL: strings.TrimSuffix(public, "/") + "/" + rel, Storage: storage, Size: int64(len(data))}, nil
+}
+
+// enqueueUpload 把 WebDAV 上传丢进后台队列（仅 mode=both 使用）
+func (s *ImageService) enqueueUpload(rel string, data []byte) {
+	s.queueOnce.Do(func() {
+		s.queue = make(chan uploadTask, webdavQueueSize)
+		for i := 0; i < webdavUploadWorkers; i++ {
+			go s.uploadWorker()
+		}
+	})
+	select {
+	case s.queue <- uploadTask{rel: rel, data: data}:
+	default:
+		// 队列满：退回单次同步上传，失败就留给 Sync 补
+		log.Printf("WebDAV 异步上传队列已满，改为同步上传 %s", rel)
+		if err := s.uploadToWebDAV(uploadTask{rel: rel, data: data}); err != nil {
+			log.Printf("WebDAV 同步补传失败 %s: %v", rel, err)
+		}
+	}
+}
+
+func (s *ImageService) uploadWorker() {
+	for task := range s.queue {
+		for attempt := 1; attempt <= webdavUploadRetries; attempt++ {
+			err := s.uploadToWebDAV(task)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, repository.ErrNotFound) {
+				log.Printf("WebDAV 异步上传跳过 %s：记录已被删除", task.rel)
+				break
+			}
+			log.Printf("WebDAV 异步上传失败 (%d/%d) %s: %v", attempt, webdavUploadRetries, task.rel, err)
+			if attempt < webdavUploadRetries {
+				time.Sleep(time.Duration(attempt) * 2 * time.Second)
+			}
+		}
+	}
+}
+
+func (s *ImageService) uploadToWebDAV(task uploadTask) error {
+	settings := s.config.Image.Storage
+	if !settings.Enabled || settings.WebDAVURL == "" {
+		return errors.New("webdav 未启用")
+	}
+	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	item, err := s.repo.File(checkCtx, task.rel)
+	cancel()
+	if err != nil {
+		return err
+	}
+	if item.WebDAV {
+		return nil
+	}
+	remote := filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, task.rel))
+	client := s.webdav()
+	if err := client.MkdirAll(filepath.Dir(remote), 0755); err != nil {
+		return err
+	}
+	if err := client.Write(remote, task.data, 0644); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	item.WebDAV = true
+	item.RemoteURL = strings.TrimSuffix(settings.WebDAVURL, "/") + "/" + remote
+	if item.Local {
+		item.Storage = "both"
+	} else {
+		item.Storage = "webdav"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.repo.SaveFile(ctx, item)
 }
 
 func (s *ImageService) Bytes(ctx context.Context, rel string) ([]byte, error) {
