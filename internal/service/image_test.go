@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -585,5 +586,91 @@ func TestImageServiceHandlesNullAndEmptyPromptAcrossSaveListSync(t *testing.T) {
 		if !rec.WebDAV || rec.Prompt != "" {
 			t.Fatalf("unexpected synced record for %q: %+v", rel, rec)
 		}
+	}
+}
+
+func TestImageSaveWithBothUploadsWebDAVAsync(t *testing.T) {
+	ctx := context.Background()
+	putStarted := make(chan struct{}, 1)
+	releasePut := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releasePut) }) }
+	var putMu sync.Mutex
+	var putPaths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "MKCOL":
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodPut:
+			putMu.Lock()
+			putPaths = append(putPaths, r.URL.Path)
+			putMu.Unlock()
+			select {
+			case putStarted <- struct{}{}:
+			default:
+			}
+			<-releasePut
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	defer release()
+
+	repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "async.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	cfg := &config.Config{Image: config.ImageSettings{
+		Storage: config.ImageStorage{Enabled: true, Mode: "both", WebDAVURL: server.URL, WebDAVRootPath: "images"},
+	}}
+	svc := &ImageService{repo: repo, config: cfg, root: t.TempDir()}
+
+	start := time.Now()
+	stored, err := svc.Save(ctx, makeValidPNG(t, 1, 2, 3), "http://localhost:8000", "async webdav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Save 被 WebDAV 上传阻塞了 %s", elapsed)
+	}
+	rec, err := repo.File(ctx, stored.Rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.WebDAV {
+		t.Fatal("上传尚未完成时 web_dav 不应为 true")
+	}
+
+	select {
+	case <-putStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("后台 WebDAV 上传没有开始")
+	}
+	release()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rec, err = repo.File(ctx, stored.Rel)
+		if err == nil && rec.WebDAV {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("后台上传结束后 web_dav 未回写: %+v err=%v", rec, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rec.Storage != "both" {
+		t.Fatalf("storage = %q, want both", rec.Storage)
+	}
+	if !strings.HasSuffix(rec.RemoteURL, stored.Rel) {
+		t.Fatalf("remote_url = %q, want suffix %q", rec.RemoteURL, stored.Rel)
+	}
+	putMu.Lock()
+	defer putMu.Unlock()
+	if len(putPaths) == 0 || !strings.HasSuffix(putPaths[0], stored.Rel) {
+		t.Fatalf("PUT paths = %#v", putPaths)
 	}
 }
