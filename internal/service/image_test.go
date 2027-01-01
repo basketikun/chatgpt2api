@@ -3,9 +3,11 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -437,6 +439,7 @@ func TestAIServiceGenerateImagePersistsPrompt(t *testing.T) {
 		DefaultModel:   "gpt-5.3",
 		ImageModelName: "gpt-image-2.6",
 		Image: config.ImageSettings{
+			StripMetadata:       true,
 			AccountConcurrency:  4,
 			AccountRetries:      1,
 			PollTimeoutSeconds:  2,
@@ -446,7 +449,8 @@ func TestAIServiceGenerateImagePersistsPrompt(t *testing.T) {
 	}
 	proxy := NewProxyService(cfg)
 	tok := makeJWT("img-prompt@example.test", "plus", "client-test", time.Now().Add(48*time.Hour))
-	stub := &multiAccountWebStub{behaviorByTok: map[string]string{tok: "ok"}}
+	clean := makeValidPNG(t, 77, 88, 99)
+	stub := &multiAccountWebStub{behaviorByTok: map[string]string{tok: "ok"}, fixture: append(bytes.Clone(clean), []byte("trailing metadata")...)}
 	proxy.tlsClient["|300"] = stub
 	proxy.tlsClient["|180"] = stub
 
@@ -473,6 +477,14 @@ func TestAIServiceGenerateImagePersistsPrompt(t *testing.T) {
 	if len(results) != 1 || results[0].URL == "" {
 		t.Fatalf("unexpected results: %#v", results)
 	}
+	b64, err := base64.StdEncoding.DecodeString(results[0].B64)
+	if err != nil || !bytes.Equal(b64, clean) || results[0].Size != int64(len(clean)) ||
+		results[0].Extension != ".png" || results[0].ContentType != "image/png" {
+		t.Fatalf("image result does not match sanitized PNG: %v", err)
+	}
+	if results[0].width != 2 || results[0].height != 2 {
+		t.Fatalf("unexpected dimensions passed to image usage: %dx%d", results[0].width, results[0].height)
+	}
 
 	items, err := images.List(ctx, "http://localhost:8000", "雪山湖畔", "", "")
 	if err != nil {
@@ -480,6 +492,79 @@ func TestAIServiceGenerateImagePersistsPrompt(t *testing.T) {
 	}
 	if len(items) != 1 || items[0]["prompt"] != wantPrompt {
 		t.Fatalf("expected generated image prompt %q in gallery, got %#v", wantPrompt, items)
+	}
+	local, err := images.Bytes(ctx, items[0]["path"].(string))
+	if err != nil || !bytes.Equal(local, b64) || items[0]["size"] != results[0].Size {
+		t.Fatalf("Base64, local file and database size differ: %v", err)
+	}
+}
+
+func TestImageSaveMetadataModesAndWebDAV(t *testing.T) {
+	ctx := context.Background()
+	input, err := os.ReadFile(filepath.Join("..", "upstream", "testdata", "vp8x_no_alpha.webp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type upload struct {
+		body []byte
+		mime string
+	}
+	uploads := make(chan upload, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "MKCOL":
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			uploads <- upload{body, r.Header.Get("Content-Type")}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "images.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	cfg := &config.Config{Image: config.ImageSettings{Storage: config.ImageStorage{
+		Enabled: true, Mode: "both", WebDAVURL: server.URL, WebDAVRootPath: "images",
+	}}}
+	images := &ImageService{repo: repo, config: cfg, root: t.TempDir()}
+	for _, strip := range []bool{true, false} {
+		cfg.Image.StripMetadata = strip
+		stored, err := images.Save(ctx, input, "http://localhost")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var remote upload
+		select {
+		case remote = <-uploads:
+		default:
+			t.Fatal("missing WebDAV upload")
+		}
+		wantSize := int64(len(input))
+		if strip {
+			wantSize = 110
+		}
+		local, err := images.Bytes(ctx, stored.Rel)
+		if err != nil || stored.Extension != ".webp" || stored.ContentType != "image/webp" || remote.mime != stored.ContentType ||
+			stored.Size != wantSize || int64(len(local)) != wantSize || !bytes.Equal(local, remote.body) || !bytes.Equal(local, stored.cleanData) {
+			t.Fatalf("inconsistent local and WebDAV image for strip_metadata=%t: size=%d upload_mime=%q err=%v", strip, stored.Size, remote.mime, err)
+		}
+		if !strip && !bytes.Equal(local, input) {
+			t.Fatal("disabled metadata stripping changed original bytes")
+		}
+		item, err := repo.File(ctx, stored.Rel)
+		if err != nil || item.Size != wantSize || item.ContentType != "image/webp" ||
+			item.Width == nil || *item.Width != 64 || item.Height == nil || *item.Height != 48 {
+			t.Fatalf("unexpected indexed WebP: %+v, %v", item, err)
+		}
 	}
 }
 

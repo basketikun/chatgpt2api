@@ -7,7 +7,9 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"image"
+	_ "image/gif"
 	"image/png"
 	"io"
 	"mime"
@@ -20,6 +22,8 @@ import (
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/basketikun/chatgpt2api/internal/imagefile"
+	"github.com/basketikun/chatgpt2api/internal/imagemeta"
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	"github.com/disintegration/imaging"
 	"github.com/studio-b12/gowebdav"
@@ -33,11 +37,18 @@ type ImageService struct {
 }
 
 type StoredImage struct {
-	Rel     string
-	URL     string
-	Storage string
-	Size    int64
+	Rel         string
+	URL         string
+	Storage     string
+	Size        int64
+	ContentType string
+	Extension   string
+	cleanData   []byte
+	width       int
+	height      int
 }
+
+var errImageSanitization = errors.New("image sanitization failed")
 
 func NewImageService(repo *repository.Repository, config *config.Config) *ImageService {
 	return &ImageService{repo: repo, config: config, root: filepath.Join("data", "images")}
@@ -48,10 +59,34 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 	if len(prompts) > 0 {
 		prompt = strings.TrimSpace(prompts[0])
 	}
+	var extension, contentType string
+	var width, height int
+	if s.config.ImageStripMetadata() {
+		clean, err := imagemeta.Sanitize(data)
+		if err != nil {
+			return StoredImage{}, fmt.Errorf("%w: %w", errImageSanitization, err)
+		}
+		data, extension, contentType = clean.Data, clean.Extension, clean.ContentType
+		width, height = clean.Width, clean.Height
+	} else {
+		info, format, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return StoredImage{}, fmt.Errorf("identify image: %w", err)
+		}
+		extension = "." + format
+		if format == "jpeg" {
+			extension = ".jpg"
+		}
+		contentType = imagefile.ContentType(extension)
+		if contentType == "" {
+			return StoredImage{}, imagemeta.ErrUnknownFormat
+		}
+		width, height = info.Width, info.Height
+	}
 	digest := md5.Sum(data)
 	now := time.Now()
-	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+".png"))
-	settings := s.config.Image.Storage
+	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+extension))
+	settings := s.config.ImageStorageSettings()
 	local, webdav := settings.Mode != "webdav", settings.Enabled && (settings.Mode == "webdav" || settings.Mode == "both")
 	remote := ""
 	if local {
@@ -62,21 +97,26 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return StoredImage{}, err
 		}
-		if err := os.WriteFile(path, data, 0644); err != nil {
+		tmp, err := imagefile.Stage(path, data, 0644)
+		if err != nil {
+			return StoredImage{}, err
+		}
+		defer os.Remove(tmp)
+		if err := os.Rename(tmp, path); err != nil {
 			return StoredImage{}, err
 		}
 	}
 	if webdav {
-		client := s.webdav()
+		client := gowebdav.NewClient(settings.WebDAVURL, settings.WebDAVUsername, settings.WebDAVPassword)
 		if err := client.MkdirAll(filepath.ToSlash(filepath.Dir(filepath.Join(settings.WebDAVRootPath, rel))), 0755); err != nil {
 			return StoredImage{}, err
 		}
 		remote = strings.TrimSuffix(settings.WebDAVURL, "/") + "/" + filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel))
+		client.SetHeader("Content-Type", contentType)
 		if err := client.Write(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel)), data, 0644); err != nil {
 			return StoredImage{}, err
 		}
 	}
-	width, height := imageSize(data)
 	storage := "local"
 	if webdav {
 		storage = "webdav"
@@ -84,7 +124,12 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 	if local && webdav {
 		storage = "both"
 	}
-	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Prompt: prompt, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
+	item := repository.File{
+		Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"),
+		Size: int64(len(data)), ContentType: contentType, Width: &width, Height: &height,
+		Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote,
+		Prompt: prompt, CreatedAt: now.Format("2006-01-02 15:04:05"),
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.repo.SaveFile(ctx, item); err != nil {
@@ -94,7 +139,9 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 	if public == "" {
 		public = baseURL + "/images"
 	}
-	return StoredImage{Rel: rel, URL: strings.TrimSuffix(public, "/") + "/" + rel, Storage: storage, Size: int64(len(data))}, nil
+	return StoredImage{Rel: rel, URL: strings.TrimSuffix(public, "/") + "/" + rel, Storage: storage,
+		Size: int64(len(data)), ContentType: contentType, Extension: extension, cleanData: data,
+		width: width, height: height}, nil
 }
 
 func (s *ImageService) Bytes(ctx context.Context, rel string) ([]byte, error) {
@@ -438,13 +485,6 @@ func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool)
 	if err != nil {
 		return nil, err
 	}
-	pngs := items[:0]
-	for _, item := range items {
-		if filepath.Ext(item.path) == ".png" {
-			pngs = append(pngs, item)
-		}
-	}
-	items = pngs
 	sort.Slice(items, func(i, j int) bool { return items[i].info.ModTime().Before(items[j].info.ModTime()) })
 	removed, freed := 0, int64(0)
 	for _, item := range items {
@@ -475,27 +515,33 @@ func (s *ImageService) CleanupExpired(ctx context.Context) error {
 		return err
 	}
 	cutoffTime := time.Now().Add(-time.Duration(s.config.Image.RetentionDays) * 24 * time.Hour)
+	thumbnails := make(map[string]bool)
 	err := filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if err == nil && !info.IsDir() && info.ModTime().Before(cutoffTime) {
+		if info.IsDir() || !isImagePath(path) {
+			return nil
+		}
+		if info.ModTime().Before(cutoffTime) {
 			return os.Remove(path)
 		}
+		thumbnails[imagefile.Thumbnail(path)] = true
 		return nil
 	})
 	if err == nil {
-		filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info.IsDir() || !strings.HasSuffix(info.Name(), "_thumbnail.png") {
+		err = filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			const suffix = "_thumbnail.png"
+			if info.IsDir() || !strings.HasSuffix(strings.ToLower(info.Name()), suffix) {
 				return nil
 			}
-			stem := strings.TrimSuffix(path, "_thumbnail.png")
-			for _, ext := range []string{".png", ".jpg", ".jpeg", ".webp"} {
-				if _, err := os.Stat(stem + ext); err == nil {
-					return nil
-				}
+			if info.ModTime().Before(cutoffTime) || !thumbnails[path[:len(path)-len(suffix)]+suffix] {
+				return os.Remove(path)
 			}
-			return os.Remove(path)
+			return nil
 		})
 		s.cleanupEmptyDirs()
 	}
@@ -582,7 +628,7 @@ func (s *ImageService) thumbnailPath(rel string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSuffix(path, filepath.Ext(path)) + "_thumbnail.png", nil
+	return imagefile.Thumbnail(path), nil
 }
 func (s *ImageService) cleanupEmptyDirs() {
 	dirs := []string{}
@@ -610,29 +656,20 @@ func localFile(rel string, path string, info os.FileInfo) repository.File {
 		}
 		file.Close()
 	}
-	return repository.File{Path: filepath.ToSlash(rel), Kind: "image", Name: filepath.Base(rel), Date: date, Size: info.Size(), Storage: "local", Local: true, Width: width, Height: height, CreatedAt: info.ModTime().Format("2006-01-02 15:04:05")}
+	return repository.File{
+		Path: filepath.ToSlash(rel), Kind: "image", Name: filepath.Base(rel), Date: date,
+		Size: info.Size(), ContentType: ContentType(rel), Width: width, Height: height,
+		Storage: "local", Local: true, CreatedAt: info.ModTime().Format("2006-01-02 15:04:05"),
+	}
 }
 func isImagePath(path string) bool {
-	name := filepath.Base(path)
-	if strings.HasSuffix(name, "_thumbnail.png") {
-		return false
-	}
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".png", ".jpg", ".jpeg", ".webp":
-		return true
-	default:
-		return false
-	}
-}
-func imageSize(data []byte) (*int, *int) {
-	value, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return nil, nil
-	}
-	return &value.Width, &value.Height
+	return imagefile.IsOriginal(path)
 }
 func strconvTime(value time.Time) string { return strconv.FormatInt(value.Unix(), 10) }
 func ContentType(path string) string {
+	if value := imagefile.ContentType(path); value != "" {
+		return value
+	}
 	value := mime.TypeByExtension(filepath.Ext(path))
 	if value == "" {
 		return "application/octet-stream"
