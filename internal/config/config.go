@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -44,6 +45,7 @@ type AccountSettings struct {
 }
 
 type ImageSettings struct {
+	StripMetadata          bool         `yaml:"strip_metadata" json:"strip_metadata"`
 	RetentionDays          int          `yaml:"retention_days" json:"retention_days"`
 	PollTimeoutSeconds     int          `yaml:"poll_timeout_secs" json:"poll_timeout_secs"`
 	PollIntervalSeconds    float64      `yaml:"poll_interval_secs" json:"poll_interval_secs"`
@@ -95,12 +97,29 @@ type CacheSettings struct {
 	DropAssistantHistory   bool `yaml:"drop_assistant_history" json:"drop_assistant_history"`
 }
 
+func defaultConfig() *Config {
+	return &Config{
+		DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0",
+		raw:     make(map[string]any),
+		Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true},
+		Image: ImageSettings{
+			StripMetadata: true, RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5,
+			PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2,
+			CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500,
+			Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
+		},
+		Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true,
+			NormalizeMessages: true, DropAdjacentDuplicates: true},
+	}
+}
+
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
+	cfg := defaultConfig()
+	cfg.path = path
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
@@ -160,18 +179,49 @@ func (c *Config) Public() map[string]any {
 	return c.publicLocked()
 }
 
+func (c *Config) ImageStripMetadata() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Image.StripMetadata
+}
+
+func (c *Config) ImageStorageSettings() ImageStorage {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Image.Storage
+}
+
 func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	raw := make(map[string]any, len(c.raw))
+	maps.Copy(raw, c.raw)
+	values = maps.Clone(values)
 	image, _ := c.raw["image"].(map[string]any)
 	if image == nil {
 		image = map[string]any{}
+	} else {
+		image = maps.Clone(image)
 	}
 	account, _ := c.raw["account"].(map[string]any)
 	if account == nil {
 		account = map[string]any{}
+	} else {
+		account = maps.Clone(account)
 	}
-	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_account_daily_limit": "account_daily_limit", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
+	imageFields := map[string]string{
+		"image_strip_metadata":         "strip_metadata",
+		"image_retention_days":         "retention_days",
+		"image_poll_timeout_secs":      "poll_timeout_secs",
+		"image_poll_interval_secs":     "poll_interval_secs",
+		"image_poll_initial_wait_secs": "poll_initial_wait_secs",
+		"image_account_concurrency":    "account_concurrency",
+		"image_account_retries":        "account_retries",
+		"image_account_daily_limit":    "account_daily_limit",
+		"image_codex_model":            "codex_model",
+		"image_codex_image_model":      "codex_image_model",
+		"image_min_free_mb":            "min_free_mb",
+	}
 	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
 	for field, key := range imageFields {
 		if value, ok := values[field]; ok {
@@ -187,35 +237,38 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	}
 	if value, ok := values["image_storage"]; ok {
 		if storage, ok := value.(map[string]any); ok {
+			storage = maps.Clone(storage)
 			previous, _ := image["storage"].(map[string]any)
 			if storage["webdav_password"] == nil || storage["webdav_password"] == "" {
 				storage["webdav_password"] = previous["webdav_password"]
 			}
 			delete(storage, "has_webdav_password")
+			value = storage
 		}
 		image["storage"] = value
 		delete(values, "image_storage")
 	}
-	c.raw["image"], c.raw["account"] = image, account
+	raw["image"], raw["account"] = image, account
 	for key, value := range values {
 		if key != "api-key" {
 			if key == "proxy_runtime" {
-				value = preserveClearance(c.raw[key], value)
+				value = preserveClearance(raw[key], value)
 			}
-			c.raw[key] = value
+			raw[key] = value
 		}
 	}
-	data, err := yaml.Marshal(c.raw)
+	data, err := yaml.Marshal(raw)
 	if err != nil {
+		return nil, err
+	}
+	current := defaultConfig()
+	if err := yaml.Unmarshal(data, current); err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(c.path, data, 0600); err != nil {
 		return nil, err
 	}
-	var current Config
-	if err := yaml.Unmarshal(data, &current); err != nil {
-		return nil, err
-	}
+	c.raw = raw
 	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
 	c.ImageModelName = current.ImageModelName
 	if current.MaxUploadMB > 0 {
@@ -232,6 +285,7 @@ func (c *Config) publicLocked() map[string]any {
 	delete(result, "image")
 	delete(result, "account")
 	result["image_model_name"] = c.ImageModelName
+	result["image_strip_metadata"] = c.Image.StripMetadata
 	result["image_retention_days"] = c.Image.RetentionDays
 	result["image_poll_timeout_secs"] = c.Image.PollTimeoutSeconds
 	result["image_poll_interval_secs"] = c.Image.PollIntervalSeconds

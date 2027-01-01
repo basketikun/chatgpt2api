@@ -25,6 +25,7 @@ type multiAccountWebStub struct {
 	behaviorByTok  map[string]string // "ok" | "quota_text" | "upload_429" | "policy" | "delayed_text_then_img"
 	pollCountByCID map[string]int
 	callsByTok     map[string]int
+	fixture        []byte
 }
 
 func (stub *multiAccountWebStub) Do(req *http.Request) (*http.Response, error) {
@@ -40,6 +41,9 @@ func (stub *multiAccountWebStub) Do(req *http.Request) (*http.Response, error) {
 	stub.mu.Unlock()
 
 	pngBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	if stub.fixture != nil {
+		pngBytes = stub.fixture
+	}
 
 	switch req.URL.Path {
 	case "/":
@@ -96,6 +100,35 @@ func (stub *multiAccountWebStub) Do(req *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(pngBytes)))}, nil
 	default:
 		return nil, fmt.Errorf("unexpected test endpoint %s", req.URL.Path)
+	}
+}
+
+func TestAIImageSanitizationErrorDoesNotSwitchAccounts(t *testing.T) {
+	ctx := context.Background()
+	accounts, ai, stub, tokens := setupMultiWebAI(t, map[string]string{"first@example.test": "ok", "second@example.test": "ok"})
+	ai.config.Image.StripMetadata = true
+	pngData := makeValidPNG(t, 1, 2, 3)
+	stub.fixture = pngData[:len(pngData)-1]
+	log := ai.logs.NewCallLog(Identity{ID: "admin", Routes: []string{"web"}}, "/v1/images/generations", "gpt-image-2.6", "POST", "test", time.Now())
+	_, err := ai.Images(ctx, ImageRequest{Prompt: "test", Count: 1}, log)
+	var imageErr *ImageError
+	if !errors.As(err, &imageErr) || imageErr.Status != stdhttp.StatusBadGateway ||
+		imageErr.Code != "image_sanitization_failed" || imageRetryable(imageErr) {
+		t.Fatalf("unexpected sanitization failure: %v", err)
+	}
+	if len(stub.callsByTok) != 1 {
+		t.Fatalf("generated using %d accounts, want 1", len(stub.callsByTok))
+	}
+	for _, token := range tokens {
+		item, err := accounts.Account(ctx, token)
+		if err != nil || item.Status != "正常" || item.ImageInflight != 0 {
+			t.Fatalf("unexpected account state after sanitization failure: status=%q in-flight=%d err=%v",
+				item.Status, item.ImageInflight, err)
+		}
+	}
+	files, err := ai.images.localImages()
+	if err != nil || len(files) != 0 {
+		t.Fatalf("sanitization failure stored files: %d, %v", len(files), err)
 	}
 }
 

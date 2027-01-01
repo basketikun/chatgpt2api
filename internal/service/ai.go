@@ -65,6 +65,11 @@ type ImageResult struct {
 	B64           string
 	URL           string
 	RevisedPrompt string
+	ContentType   string
+	Extension     string
+	Size          int64
+	width         int
+	height        int
 }
 type ImageError struct {
 	Err            error
@@ -486,10 +491,14 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	stored, err := s.images.Save(ctx, data, request.BaseURL, request.Prompt)
 	if err != nil {
 		imageErr := newImageError(err)
+		if errors.Is(err, errImageSanitization) {
+			imageErr = &ImageError{Err: err, Status: http.StatusBadGateway, Type: "server_error", Code: "image_sanitization_failed"}
+		}
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, lease.AccountID, false, false, imageErr
 	}
-	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, RevisedPrompt: request.Prompt}
+	result := ImageResult{B64: base64.StdEncoding.EncodeToString(stored.cleanData), URL: stored.URL, RevisedPrompt: request.Prompt,
+		ContentType: stored.ContentType, Extension: stored.Extension, Size: stored.Size, width: stored.width, height: stored.height}
 	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL})
 	outcome = repository.ImageOutcome{Kind: repository.ImageOutcomeSuccess}
 	return result, lease.AccountID, false, false, nil
@@ -608,7 +617,12 @@ func newImageError(err error) *ImageError {
 
 // imageRetryable 判断换账号重试是否有意义：内容违规和上游准备参数被拒绝都与账号无关。
 func imageRetryable(err *ImageError) bool {
-	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected"
+	switch err.Code {
+	case "content_policy_violation", "upstream_prepare_rejected", "image_sanitization_failed":
+		return false
+	default:
+		return true
+	}
 }
 
 func imageValue(values []string, index int, fallback string) string {
